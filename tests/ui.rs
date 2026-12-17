@@ -1418,3 +1418,46 @@ fn protobuf_body_and_files() {
     shot(&mut h, "pb-4-arquivos");
     assert!(h.query_by_label("2 files · 1 service").is_some());
 }
+
+#[test]
+fn the_environment_list_shows_more_and_says_so() {
+    let named = |n: usize| (1..=n).map(|i| Environment { name: format!("Ambiente {i}"), ..Default::default() }).collect::<Vec<_>>();
+    let (mut h, _d) = start(Some(Workspace { environments: named(1), ..Default::default() }));
+    let open = |h: &mut Harness<App>| {
+        h.get_all_by_role(Role::ComboBox).find(|n| n.accesskit_node().value().as_deref() == Some("No environment")).unwrap().click();
+        h.run_steps(8);
+    };
+    open(&mut h);
+    shot(&mut h, "amb-1");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    // Criados depois de a lista já ter sido aberta.
+    let some = named(8);
+    h.state_mut().ws.environments = some.clone();
+    h.run_steps(4);
+    open(&mut h);
+    shot(&mut h, "amb-8");
+    // Um clique de verdade: só funciona no que está à vista.
+    let at = h.get_by_label("Ambiente 8").rect().center();
+    drag(&mut h, at, at, 2);
+    assert_eq!(h.state().ws.active_env, Some(some[7].id));
+    h.state_mut().ws.active_env = None;
+    let many = named(40);
+    h.state_mut().ws.environments = many.clone();
+    h.run_steps(4);
+    open(&mut h);
+    shot(&mut h, "amb-40");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    // Com um do fim escolhido, a lista abre nele.
+    h.state_mut().ws.active_env = Some(many[30].id);
+    h.run_steps(4);
+    h.get_all_by_role(Role::ComboBox).find(|n| n.accesskit_node().value().as_deref() == Some("Ambiente 31")).unwrap().click();
+    h.run_steps(30);
+    shot(&mut h, "amb-31");
+    let at = h.get_by_label("Ambiente 33").rect().center();
+    drag(&mut h, at, at, 2);
+    h.run_steps(4);
+    assert_eq!(h.state().ws.active_env, Some(many[32].id));
+    assert!(h.query_by_label("Ambiente 34").is_none(), "escolher fecha a lista");
+}

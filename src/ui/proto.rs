@@ -424,7 +424,7 @@ fn type_page(ui: &mut Ui, schema: &Schema, ty: &str, trail: &mut Vec<String>) {
 fn message_combo(ui: &mut Ui, id: Id, label: &str, none: &str, names: &[String], current: &mut String, filter: &mut String) -> bool {
     let before = current.clone();
     let shown = if current.is_empty() { none } else { short(current) };
-    let combo = kit::combo(id, shown, 170.0).show_ui(ui, |ui| {
+    let combo = kit::combo(id, shown, 170.0).searchable().show_ui(ui, |ui| {
         ui.set_min_width(260.0);
         if names.len() > 12 {
             let width = ui.available_width();
@@ -432,11 +432,13 @@ fn message_combo(ui: &mut Ui, id: Id, label: &str, none: &str, names: &[String],
         }
         if kit::choice(ui, current.is_empty(), none).clicked() {
             current.clear();
+            ui.close();
         }
         let needle = filter.trim().to_lowercase();
         for n in names.iter().filter(|n| n.to_lowercase().contains(&needle)).take(300) {
             if kit::choice(ui, n == current, n).clicked() {
                 current.clone_from(n);
+                ui.close();
             }
         }
     });

@@ -3,7 +3,7 @@
 use super::theme::Palette;
 use super::widgets::{hint, named, pal};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align, Align2, Button, Color32, ComboBox, CornerRadius, FontId, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, WidgetText, WidgetType, pos2, vec2};
+use egui::{Align, Align2, Button, Color32, CornerRadius, FontId, Id, InnerResponse, Layout, Margin, Popup, PopupCloseBehavior, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, WidgetText, WidgetType, pos2, vec2};
 pub use egui_phosphor::regular as icon;
 
 /// Altura de tudo o que se clica ou preenche.
@@ -149,10 +149,94 @@ pub fn search_with(ui: &mut Ui, edit: TextEdit, label: &str, width: f32) -> Resp
     r
 }
 
-pub fn combo(id: impl std::hash::Hash, selected: impl Into<WidgetText>, width: f32) -> ComboBox {
-    ComboBox::from_id_salt(id).selected_text(selected).width(width).height(400.0).icon(|ui, rect, visuals, _| {
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::CARET_DOWN, icon_font(12.0), visuals.fg_stroke.color);
-    })
+pub fn combo(id: impl std::hash::Hash, selected: impl Into<WidgetText>, width: f32) -> Combo {
+    Combo { id: Id::new(id), selected: selected.into(), width, searchable: false }
+}
+
+/// O seletor do egui guarda a altura da primeira abertura e não cresce mais quando a lista aumenta.
+pub struct Combo {
+    id: Id,
+    selected: WidgetText,
+    width: f32,
+    searchable: bool,
+}
+
+/// Altura da lista aberta. A metade de linha no fim já sugere que ela continua.
+const LIST: f32 = 12.5 * (CONTROL + 6.0);
+
+impl Combo {
+    /// Com um campo de busca dentro: só escolher, com `ui.close()`, ou clicar fora fecha a lista.
+    pub fn searchable(self) -> Self {
+        Self { searchable: true, ..self }
+    }
+
+    pub fn show_ui<R>(self, ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> InnerResponse<Option<R>> {
+        let id = ui.make_persistent_id(self.id);
+        let popup = id.with("lista");
+        let open = Popup::is_id_open(ui.ctx(), popup);
+        let pad = ui.spacing().button_padding.x;
+        let value = self.selected.text().to_owned();
+        let (_, rect) = ui.allocate_space(vec2(self.width.min(ui.available_size_before_wrap().x.max(60.0)), CONTROL));
+        let response = ui.interact(rect, id, Sense::click());
+        response.widget_info(|| {
+            let mut info = WidgetInfo::new(WidgetType::ComboBox);
+            info.enabled = ui.is_enabled();
+            info.current_text_value = Some(value.clone());
+            info
+        });
+        if ui.is_rect_visible(rect) {
+            let v = if open { ui.visuals().widgets.open } else { *ui.style().interact(&response) };
+            ui.painter().rect(rect, v.corner_radius, v.weak_bg_fill, v.bg_stroke, StrokeKind::Inside);
+            let arrow = pos2(rect.right() - pad - 6.0, rect.center().y);
+            ui.painter().text(arrow, Align2::CENTER_CENTER, icon::CARET_DOWN, icon_font(12.0), v.fg_stroke.color);
+            let space = arrow.x - 10.0 - rect.left() - pad;
+            let text = self.selected.into_galley(ui, Some(egui::TextWrapMode::Truncate), space, egui::TextStyle::Button);
+            ui.painter().galley(pos2(rect.left() + pad, rect.center().y - text.size().y / 2.0), text, v.text_color());
+        }
+
+        let screen = ui.ctx().content_rect();
+        let room = (screen.bottom() - rect.bottom()).max(rect.top() - screen.top()) - 24.0;
+        let height = LIST.min(room.max(3.0 * CONTROL));
+        let close = if self.searchable { PopupCloseBehavior::CloseOnClickOutside } else { PopupCloseBehavior::CloseOnClick };
+        let inner = Popup::menu(&response).id(popup).width(rect.width()).close_behavior(close).style(egui::style::StyleModifier::default()).show(|ui| {
+            ui.set_min_width(ui.available_width());
+            // Ao abrir, a opção atual precisa estar à vista.
+            ui.data_mut(|d| d.insert_temp(Id::new(REVEAL), !open));
+            let out = ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                contents(ui)
+            });
+            ui.data_mut(|d| d.remove::<bool>(Id::new(REVEAL)));
+            more(ui, out.inner_rect, out.state.offset.y > 1.0, out.state.offset.y + out.inner_rect.height() < out.content_size.y - 1.0);
+            out.inner
+        });
+        InnerResponse { inner: inner.map(|r| r.inner), response }
+    }
+}
+
+const REVEAL: &str = "mostrar a opção atual";
+
+/// Uma seta sobre a borda da lista, do lado em que há mais opções.
+fn more(ui: &Ui, rect: Rect, above: bool, below: bool) {
+    let p = pal(ui);
+    let solid = ui.visuals().window_fill();
+    for (on, edge, inside, arrow) in [(above, rect.top(), 1.0, icon::CARET_UP), (below, rect.bottom(), -1.0, icon::CARET_DOWN)] {
+        if !on {
+            continue;
+        }
+        let mut mesh = egui::Mesh::default();
+        for (y, color) in [(-5.0, solid), (16.0, solid), (34.0, Color32::TRANSPARENT)] {
+            for x in [rect.left(), rect.right()] {
+                mesh.colored_vertex(pos2(x, edge + inside * y), color);
+            }
+        }
+        for i in [0, 2] {
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i + 1, i + 2, i + 3);
+        }
+        ui.painter().add(mesh);
+        ui.painter().text(pos2(rect.center().x, edge + inside * 9.0), Align2::CENTER_CENTER, arrow, icon_font(14.0), p.text);
+    }
 }
 
 // ---------------------------------------------------------------- textos
@@ -323,5 +407,9 @@ pub fn kind_color(p: &Palette, icon: &str) -> Color32 {
 
 /// Opção dentro de um seletor ou menu.
 pub fn choice(ui: &mut Ui, on: bool, text: impl Into<WidgetText>) -> Response {
-    ui.selectable_label(on, text.into())
+    let r = ui.selectable_label(on, text.into());
+    if on && ui.data(|d| d.get_temp(Id::new(REVEAL))) == Some(true) {
+        r.scroll_to_me(Some(Align::Center));
+    }
+    r
 }

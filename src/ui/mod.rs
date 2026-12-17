@@ -484,9 +484,13 @@ impl App {
                 let current = self.ws.active_environment().map_or(tr!("No environment", "Sem ambiente").to_owned(), |e| e.name.clone());
                 let before = self.ws.active_env;
                 kit::combo("ambiente", current, 150.0).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.ws.active_env, None, tr!("No environment", "Sem ambiente"));
+                    if kit::choice(ui, before.is_none(), tr!("No environment", "Sem ambiente")).clicked() {
+                        self.ws.active_env = None;
+                    }
                     for e in &self.ws.environments {
-                        ui.selectable_value(&mut self.ws.active_env, Some(e.id), &e.name);
+                        if kit::choice(ui, before == Some(e.id), &e.name).clicked() {
+                            self.ws.active_env = Some(e.id);
+                        }
                     }
                 });
                 ui.add_space(8.0);
