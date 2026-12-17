@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Requester
-Comment=HTTP, GraphQL and WebSocket API client
-Comment[pt_BR]=Cliente de APIs HTTP, GraphQL e WebSocket
+Comment=HTTP, GraphQL, gRPC and WebSocket API client
+Comment[pt_BR]=Cliente de APIs HTTP, GraphQL, gRPC e WebSocket
 Exec=requester
 Icon=requester
 Terminal=false

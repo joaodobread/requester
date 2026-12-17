@@ -236,7 +236,7 @@ fn tidy(files: &mut Snapshot, sources: &[&Snapshot]) {
         }
     }
 
-    for kind in ["environments", "suites"] {
+    for kind in ["environments", "suites", "protos"] {
         let existing = ids(files, kind);
         let Some(root) = files.get_mut(ROOT) else { continue };
         let mut list: Vec<Uuid> = id_list(&root[kind]).into_iter().filter(|id| existing.contains(id)).collect();
@@ -245,7 +245,7 @@ fn tidy(files: &mut Snapshot, sources: &[&Snapshot]) {
                 list.push(id);
             }
         }
-        if kind == "suites" && list.is_empty() {
+        if kind != "environments" && list.is_empty() {
             root.as_object_mut().and_then(|o| o.shift_remove(kind));
         } else {
             root[kind] = list.iter().map(Uuid::to_string).collect();

@@ -1,5 +1,7 @@
 //! Dirige a interface de verdade, sem janela. Com REQUESTER_SHOTS=dir, grava imagens.
 
+mod support;
+
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers};
 use egui_kittest::Harness;
@@ -1202,7 +1204,8 @@ fn selecting_past_the_visible_part_scrolls() {
     });
     let (mut h, _dir) = start(Some(sample(port)));
     click(&mut h, "Send");
-    wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
+    // O status aparece antes do corpo.
+    wait(&mut h, "resposta", |h| h.query_by_label_contains("linha 1 x").is_some());
     h.run_steps(3);
     let first = h.get_by_label_contains("linha 1 x").rect();
 
@@ -1308,4 +1311,110 @@ fn palette_finds_runs_and_sends() {
     enter(&mut h);
     wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
     assert_eq!((active(&h).method.as_str(), active(&h).body.text.as_str()), ("POST", "{\"a\": 1}"));
+}
+
+#[test]
+fn grpc_from_the_server_to_the_answer() {
+    let address = support::server(support::Reflection::V1);
+    let request = Request { name: "New gRPC request".into(), protocol: Protocol::Grpc, url: "{{host}}".into(), headers: vec![KeyValue::new("x-quem", "ana")], ..Default::default() };
+    let id = request.id;
+    let ws = Workspace { items: vec![Node::Request(Box::new(request))], globals: vec![KeyValue::new("host", &address)], open_tabs: vec![id], active_tab: Some(id), ..Default::default() };
+    let (mut h, dir) = start(Some(ws));
+    assert!(h.query_by_label("Params").is_none() && h.query_by_label("Metadata (1)").is_some());
+    shot(&mut h, "grpc-0");
+    click(&mut h, "Load methods");
+    wait(&mut h, "os métodos", |h| h.query_by_label("Buscar").is_some());
+    shot(&mut h, "grpc-1-metodos");
+    click(&mut h, "Buscar");
+    let r = active(&h);
+    assert_eq!((r.name.as_str(), r.proto.method.as_str()), ("Buscar", "loja.v1.Pedidos/Buscar"));
+    assert_eq!(r.body.text, "{\n  \"codigo\": \"\",\n  \"quantos\": 0\n}");
+    click(&mut h, "Acompanhar");
+    click(&mut h, "Buscar");
+    assert_eq!(active(&h).name, "Buscar", "o nome segue o método enquanto a pessoa não escolhe outro");
+
+    replace(&mut h, "Message", "{\"codigo\": \"a1\", \"quanto\": 1}");
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("quanto").is_some(), "o erro aparece antes de enviar");
+    shot(&mut h, "grpc-2-erro");
+    replace(&mut h, "Message", "{\n  \"codigo\": \"a1\"\n}");
+    click(&mut h, "Send");
+    wait(&mut h, "a resposta", |h| h.state().ws.history.first().is_some_and(|e| e.status == Some(0)));
+    h.run_steps(4);
+    shot(&mut h, "grpc-3-resposta");
+    assert!(h.query_by_label("0 OK").is_some());
+
+    // Os campos de um tipo, e os dos tipos dentro dele.
+    h.get_all_by_label("Pedido").last().unwrap().click();
+    h.run_steps(4);
+    shot(&mut h, "grpc-4-tipo");
+    click(&mut h, "Situacao");
+    assert!(h.query_by_label("ENTREGUE").is_some());
+    click(&mut h, "Back");
+    click(&mut h, "Back");
+
+    click(&mut h, "Conversar");
+    replace(&mut h, "Message", "{\"texto\": \"oi\"}");
+    click(&mut h, "Send");
+    wait(&mut h, "o eco", |h| h.query_by_label_contains("OI").is_some());
+    replace(&mut h, "Message", "{\"texto\": \"mais uma\"}");
+    click(&mut h, "Send message");
+    wait(&mut h, "o segundo eco", |h| h.query_by_label_contains("MAIS UMA").is_some());
+    shot(&mut h, "grpc-5-conversa");
+    click(&mut h, "Finish");
+    wait(&mut h, "o fim", |h| h.query_by_label("0 OK").is_some());
+    shot(&mut h, "grpc-6-fim");
+    h.state_mut().ws.settings.dark = false;
+    h.state_mut().ws.settings.side_by_side = true;
+    h.run_steps(4);
+    shot(&mut h, "grpc-7-claro");
+
+    // O que o servidor contou continua depois de reabrir.
+    h.state_mut().save_now();
+    let app = App::new(&dir.0).unwrap();
+    assert!(app.ws.servers.get(&format!("http://{address}")).is_some());
+}
+
+#[test]
+fn protobuf_body_and_files() {
+    let port = server();
+    let request = Request { name: "Corpo".into(), method: "POST".into(), url: format!("http://127.0.0.1:{port}/p"), body: Body { mode: BodyMode::Protobuf, ..Default::default() }, ..Default::default() };
+    let id = request.id;
+    let ws = Workspace { items: vec![Node::Request(Box::new(request))], open_tabs: vec![id], active_tab: Some(id), ..Default::default() };
+    let (mut h, dir) = start(Some(ws));
+    click(&mut h, "Body (Protobuf)");
+    shot(&mut h, "pb-0");
+    let files = dir.0.join("protos");
+    std::fs::create_dir_all(files.join("comum")).unwrap();
+    std::fs::write(files.join("loja.proto"), support::LOJA).unwrap();
+    std::fs::write(files.join("comum/dinheiro.proto"), support::DINHEIRO).unwrap();
+    // Soltar o arquivo na janela: o que ele importa vem junto, e a request aberta passa a usá-lo.
+    h.input_mut().dropped_files.push(egui::DroppedFile { path: Some(files.join("loja.proto")), ..Default::default() });
+    wait(&mut h, "os arquivos", |h| h.state().ws.protos.len() == 1);
+    h.run_steps(3);
+    assert_eq!(active(&h).proto.set, Some(h.state().ws.protos[0].id));
+    assert_eq!(h.state().ws.protos[0].files.len(), 2);
+    click(&mut h, "Message in the body");
+    click(&mut h, "loja.v1.Item");
+    assert_eq!(active(&h).body.text, "{\n  \"nome\": \"\",\n  \"quantidade\": 0\n}");
+    click(&mut h, "Message in the response");
+    shot(&mut h, "pb-1-tipos");
+    h.get_all_by_label("loja.v1.Pedido").last().unwrap().click();
+    h.run_steps(4);
+    assert_eq!(active(&h).proto.response, "loja.v1.Pedido");
+    // Este servidor responde JSON, que aparece como veio.
+    click(&mut h, "Send");
+    wait(&mut h, "a resposta", |h| h.state().ws.history.first().is_some_and(|e| e.status == Some(200)));
+    shot(&mut h, "pb-2-resposta");
+    click(&mut h, "Preview");
+    shot(&mut h, "pb-3-previa");
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::P);
+    h.run_steps(4);
+    h.event(Event::Text("see the .proto".into()));
+    h.run_steps(4);
+    h.key_press(Key::Enter);
+    h.run_steps(5);
+    shot(&mut h, "pb-4-arquivos");
+    assert!(h.query_by_label("2 files · 1 service").is_some());
 }

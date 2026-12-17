@@ -5,6 +5,7 @@ use super::highlight::{self, Colored, Syntax, format_json};
 use super::theme::mono;
 use super::widgets::pal;
 use crate::curl;
+use crate::model::Protocol;
 use crate::prepare::{Payload, Prepared};
 use egui::{Label, RichText, Ui};
 
@@ -33,11 +34,17 @@ enum Body {
 impl Call {
     pub fn new(p: &Prepared, automatic: Vec<(String, String)>) -> Self {
         let kind = p.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.to_lowercase()).unwrap_or_default();
+        let mut url = p.url.to_string();
+        let json = |t: &str| Body::Text { text: Colored::new(if serde_json::from_str::<serde::de::IgnoredAny>(t).is_ok() { format_json(t) } else { t.to_owned() }, Syntax::Json), cut: false };
         let body = match &p.payload {
+            Payload::Grpc(g) => {
+                url = format!("{}/{}", url.trim_end_matches('/'), g.method);
+                json(&g.text)
+            }
             Payload::Empty => Body::Empty,
             Payload::Text(t) if kind.contains("x-www-form-urlencoded") => Body::Parts(url::form_urlencoded::parse(t.as_bytes()).into_owned().collect()),
-            Payload::Text(t) => {
-                let syntax = if kind.contains("json") {
+            Payload::Text(t) | Payload::Protobuf { text: t, .. } => {
+                let syntax = if kind.contains("protobuf") || kind.contains("json") {
                     Syntax::Json
                 } else if kind.contains("xml") {
                     Syntax::Xml
@@ -57,8 +64,8 @@ impl Call {
         };
         Self {
             curl: curl::generate(p),
-            method: p.method.clone(),
-            url: p.url.to_string(),
+            method: if p.protocol == Protocol::Grpc { "gRPC".into() } else { p.method.clone() },
+            url,
             query: p.url.query_pairs().into_owned().collect(),
             headers: p.headers.clone(),
             automatic,

@@ -78,6 +78,7 @@ fn commands(ws: &Workspace, now: &Now) -> Vec<Command> {
         (icon::GLOBE, "New HTTP request", "Nova request HTTP", "", Action::New(f, NewKind::Http)),
         (icon::GRAPH, "New GraphQL query", "Nova query GraphQL", "", Action::New(f, NewKind::GraphQl)),
         (icon::PLUGS_CONNECTED, "New WebSocket", "Novo WebSocket", "", Action::New(f, NewKind::WebSocket)),
+        (icon::SHARE_NETWORK, "New gRPC request", "Nova request gRPC", "", Action::New(f, NewKind::Grpc)),
         (icon::FOLDER, "New folder", "Nova pasta", "", Action::NewFolder(f, None)),
         (icon::BRACKETS_CURLY, "New environment", "Novo ambiente", "", Action::NewEnvironment),
         (icon::FLASK, "New test suite", "Nova suíte de testes", "", Action::NewSuite),
@@ -101,6 +102,9 @@ fn commands(ws: &Workspace, now: &Now) -> Vec<Command> {
         (icon::BRACKETS_CURLY, "Edit environments and variables", "Editar ambientes e variáveis", keys!("E"), Action::Environments),
         (icon::TERMINAL_WINDOW, "Import cURL", "Importar cURL", keys!("I"), Action::ImportCurl),
         (icon::FILE_ARROW_DOWN, "Import a file (Swagger, Postman, Insomnia)", "Importar um arquivo (Swagger, Postman, Insomnia)", "", Action::ImportFile),
+        (icon::FILE_CODE, "Import .proto files (gRPC, Protobuf)", "Importar arquivos .proto (gRPC, Protobuf)", "", Action::PickProtos { folder: false, request: None }),
+        (icon::FILE_CODE, "Import a folder of .proto files", "Importar uma pasta de arquivos .proto", "", Action::PickProtos { folder: true, request: None }),
+        (icon::FILE_CODE, "See the .proto files", "Ver os arquivos .proto", "", Action::Protos),
         (icon::LINK, "Import Swagger from an address", "Importar Swagger de um endereço", "", Action::AskImportUrl),
         (icon::UPLOAD_SIMPLE, "Export everything, Requester format", "Exportar tudo, formato Requester", "", Action::ExportBundle(None)),
         (icon::UPLOAD_SIMPLE, "Export requests, Postman format", "Exportar requests, formato Postman", "", Action::ExportPostman(None)),
@@ -150,10 +154,12 @@ fn items(ws: &Workspace, text: &str, raw: &str, now: &Now, p: &super::theme::Pal
 
     let mut out = vec![];
     let lower = text.to_lowercase();
-    if ["http://", "https://", "ws://", "wss://"].iter().any(|s| lower.starts_with(s)) && !text.contains(' ') {
+    if ["http://", "https://", "ws://", "wss://", "grpc://", "grpcs://"].iter().any(|s| lower.starts_with(s)) && !text.contains(' ') {
         let mut r = Request { name: curl::suggest_name(text), url: text.to_owned(), ..Default::default() };
         if lower.starts_with("ws") {
             r.protocol = Protocol::WebSocket;
+        } else if lower.starts_with("grpc") {
+            r.protocol = Protocol::Grpc;
         }
         crate::urlparts::params_from_url(&mut r);
         crate::urlparts::sync_path_params(&mut r);

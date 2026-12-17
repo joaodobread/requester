@@ -10,8 +10,9 @@ A native desktop API client, written in Rust with [egui](https://github.com/emil
 
 ## Features
 
-- **HTTP, GraphQL, SSE and WebSocket**, with JSON, XML, form, multipart and binary bodies.
+- **HTTP, GraphQL, gRPC, SSE and WebSocket**, with JSON, XML, form, multipart, Protobuf and binary bodies.
 - **GraphQL explorer**: loads the schema by introspection, builds the query with clicks, and completes and checks it as you type.
+- **gRPC**: lists the methods by server reflection or from your `.proto` files, fills in an example message, and handles streaming in both directions. You read and write JSON.
 - **Folders and subfolders** with their own variables, auth and scripts, inherited by everything inside.
 - **Variables** (`{{name}}`) from environments, folders and globals, and **named parameters** (`/users/:id`).
 - **Value generators**: `{{$uuid}}`, `{{$presentDate}}`, `{{$futureDate(7d)}}`, `{{$randomInt(1, 6)}}` and more.

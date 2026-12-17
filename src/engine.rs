@@ -2,6 +2,7 @@
 
 use crate::model::{Protocol, Settings};
 use crate::prepare::{Payload, Prepared};
+use crate::proto::{self, grpc};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::cookie::{CookieStore, Jar};
@@ -42,10 +43,15 @@ pub enum Event {
     WsMessage { direction: Direction, text: String, binary: bool },
     WsClosed(String),
     Failed(String),
+    /// Uma chamada gRPC com várias mensagens começou. `true` se ainda aceita outras.
+    Opened(bool),
+    /// Algo que a pessoa precisa saber e que não encerra a chamada.
+    Note(String),
 }
 
 pub enum WsCommand {
     Send(String),
+    /// Fecha o WebSocket, ou avisa ao gRPC que não há mais mensagens.
     Close,
 }
 
@@ -65,13 +71,13 @@ impl Drop for Job {
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
-struct Out {
+pub(crate) struct Out {
     tx: Sender<Event>,
     notify: Notify,
 }
 
 impl Out {
-    fn emit(&self, e: Event) {
+    pub(crate) fn emit(&self, e: Event) {
         let _ = self.tx.send(e);
         (self.notify)();
     }
@@ -81,7 +87,8 @@ pub struct Engine {
     runtime: tokio::runtime::Runtime,
     jar: Arc<Jar>,
     /// Reaproveita conexões enquanto as configurações não mudam.
-    cached: Option<(Settings, Protocol, Client)>,
+    /// Das configurações atuais, um por protocolo.
+    cached: Option<(Settings, Vec<(Protocol, Client)>)>,
 }
 
 impl Engine {
@@ -96,11 +103,12 @@ impl Engine {
     }
 
     fn client(&mut self, settings: &Settings, protocol: Protocol) -> Result<Client, String> {
-        if let Some((s, p, c)) = &self.cached
-            && s == settings
-            && *p == protocol
-        {
-            return Ok(c.clone());
+        if self.cached.as_ref().is_none_or(|(s, _)| s != settings) {
+            self.cached = Some((settings.clone(), vec![]));
+        }
+        let known = self.cached.iter().flat_map(|(_, list)| list).find(|(p, _)| *p == protocol);
+        if let Some((_, client)) = known {
+            return Ok(client.clone());
         }
         let mut b = Client::builder()
             .user_agent(concat!("Requester/", env!("CARGO_PKG_VERSION")))
@@ -117,8 +125,14 @@ impl Engine {
         if protocol == Protocol::WebSocket {
             b = b.http1_only(); // o upgrade é um mecanismo do HTTP/1.1
         }
+        if protocol == Protocol::Grpc {
+            // As mensagens têm compressão própria, e um redirecionamento perderia o corpo.
+            b = b.http2_prior_knowledge().redirect(redirect::Policy::none()).no_gzip().no_brotli().no_deflate().no_zstd();
+        }
         let client = b.build().map_err(|e| chain(&e))?;
-        self.cached = Some((settings.clone(), protocol, client.clone()));
+        if let Some((_, list)) = &mut self.cached {
+            list.push((protocol, client.clone()));
+        }
         Ok(client)
     }
 
@@ -126,8 +140,14 @@ impl Engine {
     pub fn automatic(&self, p: &Prepared, settings: &Settings) -> Vec<(String, String)> {
         let host = p.url.host_str().unwrap_or_default();
         let mut out = vec![("Host".to_owned(), p.url.port().map_or(host.to_owned(), |port| format!("{host}:{port}")))];
-        if let Payload::Text(t) = &p.payload {
-            out.push(("Content-Length".into(), t.len().to_string()));
+        match &p.payload {
+            Payload::Text(t) => out.push(("Content-Length".into(), t.len().to_string())),
+            Payload::Protobuf { bytes, .. } => out.push(("Content-Length".into(), bytes.len().to_string())),
+            _ => {}
+        }
+        if p.protocol == Protocol::Grpc {
+            out.extend([("Content-Type", "application/grpc"), ("TE", "trailers"), ("User-Agent", concat!("Requester/", env!("CARGO_PKG_VERSION")))].map(|(k, v)| (k.into(), v.into())));
+            return out;
         }
         for (k, v) in [("User-Agent", concat!("Requester/", env!("CARGO_PKG_VERSION"))), ("Accept", "*/*"), ("Accept-Encoding", "zstd, gzip, deflate, br")] {
             out.push((k.into(), v.into()));
@@ -150,6 +170,7 @@ impl Engine {
             let result = match client {
                 Err(e) => Err(e),
                 Ok(c) if prepared.protocol == Protocol::WebSocket => websocket(c, prepared, limit, commands, &out).await,
+                Ok(c) if prepared.protocol == Protocol::Grpc => grpc::run(c, prepared, limit, Some(commands), &out).await,
                 Ok(c) => http(c, prepared, limit, &out).await,
             };
             if let Err(e) = result {
@@ -166,6 +187,7 @@ fn time_limit(settings: &Settings) -> Option<Duration> {
 
 pub struct Fetcher {
     client: Result<Client, String>,
+    grpc: Result<Client, String>,
     limit: Option<Duration>,
     runtime: tokio::runtime::Handle,
 }
@@ -177,8 +199,24 @@ pub struct Fetched {
 }
 
 impl Fetcher {
+    fn client_for(&self, p: &Prepared) -> Result<Client, String> {
+        if p.protocol == Protocol::Grpc { self.grpc.clone() } else { self.client.clone() }
+    }
+
+    /// Pergunta ao servidor gRPC o que ele oferece e guarda a resposta.
+    pub fn reflect(&self, prepared: Prepared, servers: proto::Servers, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+        let (client, limit) = (self.grpc.clone(), self.limit);
+        self.runtime.spawn(async move {
+            let ask = async {
+                let target = grpc::Target::new(client?, &prepared, limit);
+                servers.put(&proto::address(&prepared.url), &proto::reflection::ask(&target).await?).map(drop)
+            };
+            done(ask.await);
+        });
+    }
+
     pub async fn get(&self, prepared: Prepared) -> Result<Fetched, String> {
-        collect(self.client.clone()?, prepared, self.limit).await
+        collect(self.client_for(&prepared)?, prepared, self.limit).await
     }
 
     /// Envia e entrega a resposta inteira a `done`, em outra thread.
@@ -187,7 +225,7 @@ impl Fetcher {
         prepared: Prepared,
         done: impl FnOnce(Result<Fetched, String>) + Send + 'static,
     ) -> tokio::task::AbortHandle {
-        let (client, limit) = (self.client.clone(), self.limit);
+        let (client, limit) = (self.client_for(&prepared), self.limit);
         let task = self.runtime.spawn(async move {
             let result = match client {
                 Ok(c) => collect(c, prepared, limit).await,
@@ -201,7 +239,12 @@ impl Fetcher {
 
 async fn collect(client: Client, p: Prepared, limit: Option<Duration>) -> Result<Fetched, String> {
     let (tx, events) = channel();
-    http(client, p, limit, &Out { tx, notify: Arc::new(|| {}) }).await?;
+    let out = Out { tx, notify: Arc::new(|| {}) };
+    match p.protocol {
+        Protocol::Grpc => grpc::run(client, p, limit, None, &out).await?,
+        _ => http(client, p, limit, &out).await?,
+    }
+    drop(out);
     let mut out = None;
     for event in events {
         match (event, &mut out) {
@@ -214,7 +257,7 @@ async fn collect(client: Client, p: Prepared, limit: Option<Duration>) -> Result
     out.ok_or_else(String::new)
 }
 
-async fn within<T>(limit: Option<Duration>, f: impl Future<Output = T>) -> Result<T, String> {
+pub(crate) async fn within<T>(limit: Option<Duration>, f: impl Future<Output = T>) -> Result<T, String> {
     match limit {
         None => Ok(f.await),
         Some(d) => {
@@ -224,7 +267,7 @@ async fn within<T>(limit: Option<Duration>, f: impl Future<Output = T>) -> Resul
 }
 
 /// O erro do reqwest esconde a causa real nas fontes encadeadas.
-fn chain(e: &dyn std::error::Error) -> String {
+pub(crate) fn chain(e: &dyn std::error::Error) -> String {
     let mut parts = vec![e.to_string()];
     let mut source = e.source();
     while let Some(s) = source {
@@ -237,7 +280,7 @@ fn chain(e: &dyn std::error::Error) -> String {
     parts.join(": ")
 }
 
-fn explain(e: reqwest::Error) -> String {
+pub(crate) fn explain(e: reqwest::Error) -> String {
     let detail = chain(&e.without_url());
     let lower = detail.to_lowercase();
     let hint = if lower.contains("certificate") {
@@ -287,6 +330,8 @@ async fn http(client: Client, p: Prepared, limit: Option<Duration>, out: &Out) -
     builder = match p.payload {
         Payload::Empty => builder,
         Payload::Text(t) => builder.body(t),
+        Payload::Protobuf { bytes, .. } => builder.body(bytes),
+        Payload::Grpc(_) => return Err("gRPC".into()), // vai por `grpc::run`
         Payload::File(path) => {
             let (file, len) = open(&path).await?;
             builder.header(CONTENT_LENGTH, len).body(file)
@@ -327,6 +372,10 @@ async fn http(client: Client, p: Prepared, limit: Option<Duration>, out: &Out) -
         .get(CONTENT_TYPE)
         .is_some_and(|v| v.as_bytes().to_ascii_lowercase().starts_with(b"text/event-stream"));
     let limit = limit.filter(|_| !sse);
+    // Um erro costuma vir em texto, mesmo de quem responde em Protobuf.
+    let readable = |v: &reqwest::header::HeaderValue| ["json", "text/", "xml"].iter().any(|t| v.to_str().is_ok_and(|v| v.to_lowercase().contains(t)));
+    let message = p.response.filter(|_| !response.headers().get(CONTENT_TYPE).is_some_and(readable));
+    let mut held = vec![];
     let mut total = 0;
     let mut truncated = false;
     while let Some(chunk) = within(limit, response.chunk()).await?.map_err(explain)? {
@@ -335,7 +384,19 @@ async fn http(client: Client, p: Prepared, limit: Option<Duration>, out: &Out) -
             truncated = true;
             break;
         }
-        out.emit(Event::Chunk(chunk.to_vec()));
+        match &message {
+            Some(_) => held.extend_from_slice(&chunk),
+            None => out.emit(Event::Chunk(chunk.to_vec())),
+        }
+    }
+    if let Some((schema, ty)) = message
+        && !held.is_empty()
+    {
+        let body = schema.decode_message(&ty, &held).map(|v| v.to_string().into_bytes()).unwrap_or_else(|e| {
+            out.emit(Event::Note(e));
+            held
+        });
+        out.emit(Event::Chunk(body));
     }
     out.emit(Event::Done { elapsed: start.elapsed(), truncated });
     Ok(())
@@ -427,6 +488,7 @@ impl Engine {
     pub fn fetcher(&mut self, settings: &Settings) -> Fetcher {
         Fetcher {
             client: self.client(settings, Protocol::Http),
+            grpc: self.client(settings, Protocol::Grpc),
             limit: time_limit(settings),
             runtime: self.runtime.handle().clone(),
         }

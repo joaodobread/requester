@@ -19,8 +19,9 @@ pub fn dialog(ui: &mut Ui, ws: &Workspace, parent: Option<Uuid>, focus: &mut boo
             tr!("Request", "Request"),
             vec![
                 (icon::GLOBE, "HTTP", tr!("REST and any HTTP call", "REST e qualquer chamada HTTP"), Action::New(parent, NewKind::Http)),
-                (icon::GRAPH, "GraphQL", tr!("Explore the schema and query it", "Explorar o schema e consultar"), Action::New(parent, NewKind::GraphQl)),
-                (icon::PLUGS_CONNECTED, "WebSocket", tr!("Open a connection and exchange messages", "Abrir uma conexão e trocar mensagens"), Action::New(parent, NewKind::WebSocket)),
+                (icon::GRAPH, "GraphQL", tr!("Explore and query a schema", "Explorar e consultar"), Action::New(parent, NewKind::GraphQl)),
+                (icon::PLUGS_CONNECTED, "WebSocket", tr!("Live messages both ways", "Mensagens ao vivo"), Action::New(parent, NewKind::WebSocket)),
+                (icon::SHARE_NETWORK, "gRPC", tr!("Call a Protobuf service", "Chamar um serviço Protobuf"), Action::New(parent, NewKind::Grpc)),
             ],
         ),
         (
@@ -35,7 +36,7 @@ pub fn dialog(ui: &mut Ui, ws: &Workspace, parent: Option<Uuid>, focus: &mut boo
             tr!("Import", "Importar"),
             vec![
                 (icon::TERMINAL_WINDOW, "cURL", tr!("From a copied command", "De um comando copiado"), Action::ImportCurl),
-                (icon::FILE_ARROW_DOWN, tr!("File", "Arquivo"), "Swagger, Postman, Insomnia", Action::ImportFile),
+                (icon::FILE_ARROW_DOWN, tr!("File", "Arquivo"), "Swagger, Postman, Insomnia, .proto", Action::ImportFile),
                 (icon::LINK, "Swagger", tr!("From the address of the API", "Do endereço da API"), Action::AskImportUrl),
             ],
         ),
@@ -43,7 +44,8 @@ pub fn dialog(ui: &mut Ui, ws: &Workspace, parent: Option<Uuid>, focus: &mut boo
     for (name, cards) in groups {
         kit::section(ui, name);
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+            let n = cards.len() as f32;
+            let width = (ui.available_width() - (n - 1.0) * ui.spacing().item_spacing.x) / n;
             for (icon, title, about, action) in cards {
                 if card(ui, width, icon, title, about, std::mem::take(focus)) {
                     actions.push(action);

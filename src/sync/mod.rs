@@ -6,6 +6,7 @@
 pub mod git;
 pub mod merge;
 
+use crate::proto::ProtoSet;
 use crate::model::*;
 use crate::urlparts;
 use merge::{Conflict, Side};
@@ -262,6 +263,9 @@ pub fn export(ws: &Workspace) -> Snapshot {
     for s in &ws.suites {
         out.insert(file("suites", s.id), value(s));
     }
+    for p in &ws.protos {
+        out.insert(file("protos", p.id), value(p.as_ref()));
+    }
     let mut globals = ws.globals.clone();
     redact_list(&mut globals, "");
     out.insert(GLOBALS.into(), json!({"variables": value(globals)}));
@@ -269,6 +273,9 @@ pub fn export(ws: &Workspace) -> Snapshot {
     let mut root = json!({"items": ids(&ws.items), "environments": environments});
     if !ws.suites.is_empty() {
         root["suites"] = ws.suites.iter().map(|s| s.id.to_string()).collect();
+    }
+    if !ws.protos.is_empty() {
+        root["protos"] = ws.protos.iter().map(|p| p.id.to_string()).collect();
     }
     out.insert(ROOT.into(), root);
     out.insert(MARKER.into(), marker());
@@ -335,6 +342,16 @@ pub fn apply(ws: &mut Workspace, files: &Snapshot) -> Result<(), String> {
             suites.push(Suite { id, ..parse(files, &path)? });
         }
     }
+    let mut protos = vec![];
+    for id in id_list(&root["protos"]) {
+        let path = file("protos", id);
+        if files.contains_key(&path) {
+            let set = ProtoSet { id, ..parse(files, &path)? };
+            // O mesmo conteúdo continua compilado.
+            let mine = ws.protos.iter().find(|p| p.as_ref() == &set);
+            protos.push(mine.cloned().unwrap_or_else(|| set.into()));
+        }
+    }
     let mut globals: Vec<KeyValue> = match files.get(GLOBALS) {
         Some(v) => serde_json::from_value(v["variables"].clone()).map_err(|e| trf!("Invalid file in the repository ({GLOBALS}): {e}", "Arquivo inválido no repositório ({GLOBALS}): {e}"))?,
         None => vec![],
@@ -346,7 +363,7 @@ pub fn apply(ws: &mut Workspace, files: &Snapshot) -> Result<(), String> {
         ws.active_env = environments.first().map(|e: &Environment| e.id);
     }
     ws.active_env = ws.active_env.filter(|id| environments.iter().any(|e| e.id == *id));
-    (ws.items, ws.environments, ws.globals, ws.suites) = (items, environments, globals, suites);
+    (ws.items, ws.environments, ws.globals, ws.suites, ws.protos) = (items, environments, globals, suites, protos);
 
     // Um rascunho foi feito sobre a versão antiga: leva junto o que mudou por baixo dele,
     // senão o próximo Ctrl+S desfaria a mudança do outro computador.

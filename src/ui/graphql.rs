@@ -463,7 +463,7 @@ fn tree(ui: &mut Ui, view: &mut View, schema: &Schema, kind: OpKind, doc: &Doc, 
 }
 
 /// Linhas de altura fixa: só as visíveis são desenhadas, mesmo com milhares de campos.
-fn line(ui: &mut Ui, depth: usize, add: impl FnOnce(&mut Ui)) {
+pub(super) fn line(ui: &mut Ui, depth: usize, add: impl FnOnce(&mut Ui)) {
     let size = vec2(ui.available_width(), ROW - ui.spacing().item_spacing.y);
     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_size(size);
@@ -487,7 +487,7 @@ fn arrow(ui: &mut Ui, open: bool, path: &[Step]) -> egui::Response {
     r
 }
 
-fn type_link(ui: &mut Ui, ty: &str) -> egui::Response {
+pub(super) fn type_link(ui: &mut Ui, ty: &str) -> egui::Response {
     let text = RichText::new(ty).font(theme::mono(12.0)).color(pal(ui).blue);
     ui.add(Label::new(text).truncate().sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand)
 }

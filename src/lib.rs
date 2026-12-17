@@ -12,6 +12,7 @@ pub mod jsonc;
 pub mod mcp;
 pub mod model;
 pub mod prepare;
+pub mod proto;
 pub mod script;
 pub mod storage;
 pub mod sync;

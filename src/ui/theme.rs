@@ -79,7 +79,7 @@ impl Palette {
 
     pub fn status(&self, code: u16) -> Color32 {
         match code {
-            100..=299 => self.green,
+            0 | 100..=299 => self.green, // 0 é o OK do gRPC
             300..=399 => self.blue,
             400..=499 => self.orange,
             _ => self.red,

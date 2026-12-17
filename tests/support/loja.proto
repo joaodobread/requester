@@ -1,0 +1,48 @@
+syntax = "proto3";
+package loja.v1;
+import "comum/dinheiro.proto";
+import "google/protobuf/timestamp.proto";
+
+// Pedidos da loja.
+service Pedidos {
+  // Busca um pedido pelo código.
+  rpc Buscar(Busca) returns (Pedido);
+  // Avisa a cada mudança.
+  rpc Acompanhar(Busca) returns (stream Pedido);
+  // Cria vários de uma vez.
+  rpc Importar(stream Pedido) returns (Resumo);
+  rpc Conversar(stream Fala) returns (stream Fala);
+}
+
+enum Situacao {
+  SITUACAO_NAO_INFORMADA = 0;
+  PAGO = 1;
+  ENTREGUE = 2;
+}
+
+message Busca {
+  // Código impresso na nota.
+  string codigo = 1;
+  int32 quantos = 2;
+}
+
+message Pedido {
+  string codigo = 1;
+  Situacao situacao = 2;
+  repeated Item itens = 3;
+  comum.Dinheiro total = 4;
+  google.protobuf.Timestamp criado_em = 5;
+  map<string, string> etiquetas = 6;
+  oneof pagamento {
+    string cartao = 7;
+    bool dinheiro = 8;
+  }
+}
+
+message Item {
+  string nome = 1;
+  int64 quantidade = 2;
+}
+
+message Resumo { int32 recebidos = 1; repeated string codigos = 2; }
+message Fala { string texto = 1; }

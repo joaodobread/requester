@@ -193,6 +193,9 @@ pub struct Docs {
 }
 
 pub fn reason(status: u16) -> &'static str {
+    if status < 100 {
+        return crate::proto::code_name(status);
+    }
     reqwest::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or_default()
 }
 
@@ -362,11 +365,13 @@ impl<'a> Builder<'a> {
         }
         replies.sort_by_key(|r| r.status);
         let ws = r.protocol == Protocol::WebSocket;
+        let grpc = r.protocol == Protocol::Grpc;
+        let path = if grpc { format!("/{}", r.proto.method) } else { path };
         Route {
             id: r.id,
             group: group.to_owned(),
             name: r.name.clone(),
-            method: if ws { "WS".into() } else { r.method.trim().to_uppercase() },
+            method: if ws { "WS".into() } else if grpc { "gRPC".into() } else { r.method.trim().to_uppercase() },
             server,
             path,
             description: r.description.trim().to_owned(),
@@ -432,9 +437,13 @@ impl<'a> Builder<'a> {
         let b = &r.body;
         let written = r.headers.iter().find(|h| h.enabled && h.key.trim().eq_ignore_ascii_case("content-type")).map(|h| h.value.clone());
         let mut c = Content { kind: written.or(b.mode.content_type().map(str::to_owned)).unwrap_or_default(), ..Default::default() };
-        match b.mode {
+        let grpc = r.protocol == Protocol::Grpc;
+        if grpc {
+            c.kind = r.proto.set.and_then(|id| scope.protos.iter().find(|p| p.id == id)).and_then(|p| Some(p.schema().ok()?.method(&r.proto.method)?.input.clone())).unwrap_or_else(|| "application/grpc".into());
+        }
+        match if grpc { BodyMode::Json } else { b.mode } {
             BodyMode::None => return None,
-            BodyMode::Json => match self.sample(&b.text, scope) {
+            BodyMode::Json | BodyMode::Protobuf => match self.sample(&b.text, scope) {
                 Some(v) => {
                     c.text = serde_json::to_string_pretty(&v).unwrap_or_default();
                     c.json = Some(v);
@@ -665,7 +674,7 @@ pub fn openapi(docs: &Docs) -> (Value, Vec<String>) {
     }
     let warnings = match skipped {
         0 => vec![],
-        n => vec![trf!("{n} without an equivalent in OpenAPI (WebSocket or custom method) were left out", "{n} sem equivalente no OpenAPI (WebSocket ou método próprio) ficaram de fora")],
+        n => vec![trf!("{n} without an equivalent in OpenAPI (WebSocket, gRPC or custom method) were left out", "{n} sem equivalente no OpenAPI (WebSocket, gRPC ou método próprio) ficaram de fora")],
     };
     (v, warnings)
 }

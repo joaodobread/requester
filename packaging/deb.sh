@@ -30,7 +30,7 @@ Recommends: xdg-desktop-portal, git
 Section: devel
 Priority: optional
 Homepage: https://github.com/joaodobread/requester
-Description: Native API client for HTTP, GraphQL, SSE and WebSocket
+Description: Native API client for HTTP, GraphQL, gRPC, SSE and WebSocket
  Folders, environments, value generators, JavaScript pre-request and
  post-response scripts, and import from Postman, Insomnia, OpenAPI and cURL.
  A single native binary, without an account or a cloud service.

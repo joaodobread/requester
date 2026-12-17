@@ -2,8 +2,10 @@
 
 use crate::checks::Check;
 use crate::i18n::Lang;
+use crate::proto::{ProtoRef, ProtoSet, Servers};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub const WORKSPACE_VERSION: u32 = 1;
@@ -91,11 +93,12 @@ pub enum BodyMode {
     Form,
     Multipart,
     GraphQl,
+    Protobuf,
     Binary,
 }
 
 impl BodyMode {
-    pub const ALL: [BodyMode; 8] = [
+    pub const ALL: [BodyMode; 9] = [
         Self::None,
         Self::Json,
         Self::Xml,
@@ -103,6 +106,7 @@ impl BodyMode {
         Self::Form,
         Self::Multipart,
         Self::GraphQl,
+        Self::Protobuf,
         Self::Binary,
     ];
 
@@ -115,6 +119,7 @@ impl BodyMode {
             Self::Form => "Form URL-encoded",
             Self::Multipart => "Multipart",
             Self::GraphQl => "GraphQL",
+            Self::Protobuf => "Protobuf",
             Self::Binary => tr!("Binary file", "Arquivo binário"),
         }
     }
@@ -126,6 +131,7 @@ impl BodyMode {
             Self::Xml => Some("application/xml"),
             Self::Text => Some("text/plain"),
             Self::Form => Some("application/x-www-form-urlencoded"),
+            Self::Protobuf => Some("application/x-protobuf"),
             Self::Binary => Some("application/octet-stream"),
             Self::None | Self::Multipart => None,
         }
@@ -136,7 +142,7 @@ impl BodyMode {
 #[serde(default)]
 pub struct Body {
     pub mode: BodyMode,
-    /// Conteúdo de JSON, XML e Texto.
+    /// Conteúdo de JSON, XML e Texto, e a mensagem do Protobuf em JSON.
     pub text: String,
     pub form: Vec<KeyValue>,
     pub multipart: Vec<Part>,
@@ -170,6 +176,7 @@ pub enum Protocol {
     #[default]
     Http,
     WebSocket,
+    Grpc,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -188,6 +195,8 @@ pub struct Request {
     pub headers: Vec<KeyValue>,
     pub auth: Auth,
     pub body: Body,
+    #[serde(skip_serializing_if = "ProtoRef::is_default")]
+    pub proto: ProtoRef,
     /// Rascunho de mensagem do WebSocket.
     pub ws_message: String,
     pub description: String,
@@ -214,6 +223,7 @@ impl Default for Request {
             headers: vec![],
             auth: Auth::default(),
             body: Body::default(),
+            proto: ProtoRef::default(),
             ws_message: String::new(),
             description: String::new(),
             checks: vec![],
@@ -308,6 +318,13 @@ impl Node {
         out.push(self.id());
         if let Node::Folder(f) = self {
             f.items.iter().for_each(|n| n.ids(out));
+        }
+    }
+
+    pub fn each_request(&mut self, f: &mut impl FnMut(&mut Request)) {
+        match self {
+            Node::Folder(folder) => folder.items.iter_mut().for_each(|n| n.each_request(f)),
+            Node::Request(r) => f(r),
         }
     }
 
@@ -413,6 +430,8 @@ pub struct Workspace {
     pub active_env: Option<Uuid>,
     pub globals: Vec<KeyValue>,
     pub suites: Vec<Suite>,
+    /// Arquivos `.proto`, para gRPC e Protobuf.
+    pub protos: Vec<Arc<ProtoSet>>,
     pub settings: Settings,
     pub sync: Option<crate::sync::SyncConfig>,
     pub open_tabs: Vec<Uuid>,
@@ -424,6 +443,8 @@ pub struct Workspace {
     pub history: Vec<HistoryEntry>,
     #[serde(skip)]
     pub answers: crate::answers::Answers,
+    #[serde(skip)]
+    pub servers: Servers,
 }
 
 impl Default for Workspace {
@@ -435,6 +456,8 @@ impl Default for Workspace {
             active_env: None,
             globals: vec![],
             suites: vec![],
+            protos: vec![],
+            servers: Default::default(),
             settings: Settings::default(),
             sync: None,
             answers: Default::default(),
@@ -622,6 +645,13 @@ impl Workspace {
         let new_id = copy.id();
         self.insert_beside(id, copy, true);
         Some(new_id)
+    }
+
+    /// Os arquivos `.proto` que estas requests usam.
+    pub fn protos_of(&self, node: &Node) -> Vec<Arc<ProtoSet>> {
+        let mut used = vec![];
+        node.clone().each_request(&mut |r| used.extend(r.proto.set));
+        self.protos.iter().filter(|p| used.contains(&p.id)).cloned().collect()
     }
 
     pub fn active_environment(&self) -> Option<&Environment> {

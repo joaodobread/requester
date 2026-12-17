@@ -23,6 +23,7 @@ pub enum Dialog {
     Close(Vec<Uuid>),
     SaveAs { id: Uuid, name: String, parent: Option<Uuid>, close: Option<Vec<Uuid>>, focus: bool },
     Generators,
+    Protos,
     Settings,
     Sync(sync::Form),
     /// Suíte, ou pasta cujos testes rodam. O texto filtra o que adicionar.
@@ -70,6 +71,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync:
             }
         }
         Dialog::Generators => generators(ui, actions, &mut close),
+        Dialog::Protos => super::proto::dialog(ui, ws, actions, &mut close),
         Dialog::Sync(form) => changed = sync::dialog(ui, ws, sync, form, actions, &mut close),
         Dialog::Tests(id, search) => changed = suites::dialog(ui, ws, *id, search, run, actions, &mut close),
         Dialog::Docs(view) => docs::dialog(ui, view, actions, &mut close),

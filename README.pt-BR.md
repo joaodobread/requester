@@ -46,7 +46,7 @@ cargo test
 
 ## O que faz
 
-- **Requests:** HTTP com qualquer método, GraphQL, WebSocket e respostas SSE ao vivo. Corpo em JSON, XML, texto, form, multipart com arquivos ou binário.
+- **Requests:** HTTP com qualquer método, GraphQL, gRPC, WebSocket e respostas SSE ao vivo. Corpo em JSON, XML, texto, form, multipart com arquivos, Protobuf ou binário.
 - **Organização:** pastas e subpastas, arrastar e soltar, filtro, abas e histórico das últimas 100 requests.
 - **Autenticação:** Basic, Bearer e API key. Uma pasta pode definir a autenticação de tudo que está dentro dela.
 - **Importa:** cURL (bash, Chrome e cmd do Windows), Postman v2.x, Insomnia v4 e v5, e o formato próprio. Dá para colar um cURL direto no campo de URL ou arrastar o arquivo para a janela.
@@ -171,6 +171,20 @@ O schema fica guardado em `schemas/`, na pasta de dados, e só é buscado de nov
 
 O botão no canto direito das abas põe a resposta ao lado ou embaixo da request.
 
+## gRPC e Protobuf
+
+Em **Novo → gRPC**, escreva o endereço (`localhost:50051`) e clique em **Carregar métodos**: o servidor informa os serviços que tem, se a reflexão estiver ligada. Se não estiver, importe os arquivos `.proto`, pelo seletor acima da lista ou arrastando para a janela. O que eles importam vem junto.
+
+- Escolher um método preenche a mensagem com um exemplo. Você escreve e lê em JSON, com variáveis, e um campo errado aparece antes de enviar.
+- **TLS:** `https://`, `grpcs://` ou a porta 443 usam TLS. Um endereço sem nada na frente não usa.
+- **Streaming:** a conversa aparece enquanto acontece. Se o método recebe várias mensagens, envie uma por vez e clique em **Encerrar**, ou escreva uma lista `[ … ]` para mandar todas de uma vez.
+- **Status:** é o código do gRPC, então `0` é sucesso. Testes, scripts, `$response()` e suítes funcionam como em HTTP.
+- **Metadados** ficam no lugar dos cabeçalhos. **Copiar grpcurl** dá o comando para o terminal.
+
+Para uma API **HTTP que usa Protobuf**, escolha **Protobuf** na aba Corpo e diga quais mensagens vão e voltam. O corpo sai em binário, e a resposta aparece em JSON.
+
+Os arquivos `.proto` ficam com as suas requests: entram na exportação e na sincronização. Arquivos só com extensões do `protoc` (como validação) funcionam, sem essas regras. gRPC-Web ainda não é aceito, e o formato do Postman não tem nenhum dos dois: ao exportar para ele, a mensagem vai como um corpo JSON.
+
 ## Conectar uma LLM (MCP)
 
 O Requester também é um servidor MCP: uma LLM pode ler, criar, alterar e enviar suas requests. No Claude Code:
@@ -214,7 +228,7 @@ Tudo fica em `workspace.json`, gravado automaticamente (inclusive os rascunhos),
 
 ## Ainda não tem
 
-OAuth 2 e gRPC. Ao importar, o app avisa o que ficou de fora.
+OAuth 2 e gRPC-Web. Ao importar, o app avisa o que ficou de fora.
 
 ## Código
 
@@ -229,10 +243,11 @@ OAuth 2 e gRPC. Ao importar, o app avisa o que ficou de fora.
 | `src/jsonc.rs` | comentários no JSON |
 | `src/ui/call.rs` | a chamada completa |
 | `src/graphql/`, `src/ui/graphql.rs` | schema, leitura e edição da query; explorador e editor |
+| `src/proto/`, `src/ui/proto.rs` | arquivos `.proto`, reflexão e chamada gRPC; métodos e mensagem |
 | `src/mcp.rs`, `src/ui/llm.rs` | servidor MCP e as suas ferramentas |
 | `src/sync/` | sincronização: arquivos sem segredos, junção de mudanças e git |
 | `src/i18n.rs` | idiomas; os textos ficam no lugar de uso, com `tr!` e `trf!` |
-| `src/engine.rs` | envio HTTP, SSE e WebSocket |
+| `src/engine.rs` | envio HTTP, SSE e WebSocket; o gRPC sai por `src/proto/grpc.rs` |
 | `src/curl.rs`, `src/interop/` | importação e exportação |
 | `src/ui/` | interface |
 

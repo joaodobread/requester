@@ -1,10 +1,12 @@
 //! Transforma uma `Request` editável no que de fato vai para a rede.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use uuid::Uuid;
 use crate::model::*;
 use crate::graphql;
 use crate::jsonc;
+use crate::proto::{ProtoSet, Schema, grpc::Grpc};
 use crate::urlparts;
 use crate::vars::{Problems, Scope, Segment, parse};
 use base64::Engine as _;
@@ -20,6 +22,9 @@ pub enum Payload {
     Text(String),
     Multipart(Vec<Part>),
     File(String),
+    /// O corpo binário e o JSON de onde ele saiu.
+    Protobuf { bytes: Vec<u8>, text: String },
+    Grpc(Box<Grpc>),
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +34,8 @@ pub struct Prepared {
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub payload: Payload,
+    /// Tipo Protobuf da resposta, para mostrá-la em JSON.
+    pub response: Option<(Arc<Schema>, String)>,
     /// Problemas que não impedem o envio (variável sem valor no corpo).
     pub warning: Option<String>,
 }
@@ -92,7 +99,8 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
             if key.is_empty() {
                 return Err(tr!("The API key authentication has no key name", "A autenticação por API key está sem o nome da chave").into());
             }
-            if auth.in_query {
+            // Uma chamada gRPC não tem query: a chave vai nos metadados.
+            if auth.in_query && request.protocol != Protocol::Grpc {
                 url.query_pairs_mut().append_pair(&key, &value);
             } else if !has_header(&headers, &key) {
                 headers.push((key, value));
@@ -109,6 +117,21 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
 
     let body = &request.body;
     let mut payload = Payload::Empty;
+    let mut response = None;
+    if request.protocol == Protocol::Grpc {
+        let method = request.proto.method.trim().trim_start_matches('/').to_owned();
+        if method.is_empty() {
+            return Err(tr!("Choose the method to call", "Escolha o método a chamar").into());
+        }
+        let schema = request.proto.set.is_some().then(|| proto_set(scope, request)?.schema()).transpose()?;
+        if let Some(s) = &schema
+            && s.method(&method).is_none()
+        {
+            return Err(trf!("The .proto files have no method {method}", "Os arquivos .proto não têm o método {method}"));
+        }
+        let text = scope.resolve(&jsonc::strip(&body.text), lenient);
+        payload = Payload::Grpc(Box::new(Grpc { schema, servers: scope.servers.clone(), method, text, once: false }));
+    }
     if request.protocol == Protocol::Http {
         payload = match body.mode {
             BodyMode::None => Payload::Empty,
@@ -150,6 +173,24 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
                 }
                 Payload::Text(serde_json::Value::Object(doc).to_string())
             }
+            BodyMode::Protobuf => {
+                let (schema, p) = (proto_set(scope, request)?.schema()?, &request.proto);
+                if !p.response.is_empty() {
+                    schema.message(&p.response).ok_or_else(|| trf!("The .proto files have no message {}", "Os arquivos .proto não têm a mensagem {}", p.response))?;
+                    response = Some((schema.clone(), p.response.clone()));
+                }
+                // Sem tipo de mensagem não há corpo: serve para um GET com resposta em Protobuf.
+                if p.request.is_empty() {
+                    Payload::Empty
+                } else {
+                    // Uma variável vazia deixaria o JSON inválido: aqui ela impede o envio.
+                    let text = scope.resolve(&jsonc::strip(&body.text), strict);
+                    if !strict.is_empty() {
+                        return Err(strict.message());
+                    }
+                    Payload::Protobuf { bytes: schema.encode(&p.request, &text)?, text }
+                }
+            }
             BodyMode::Binary => {
                 if body.file.is_empty() {
                     return Err(tr!("Choose the file to send as the body", "Escolha o arquivo a enviar no corpo").into());
@@ -161,10 +202,15 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
             // O boundary é gerado no envio; um valor manual quebraria o corpo.
             headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
         } else if let Some(ct) = body.mode.content_type()
+            && !(body.mode == BodyMode::Protobuf && payload == Payload::Empty)
             && !has_header(&headers, "content-type")
         {
             headers.push(("Content-Type".into(), ct.into()));
         }
+    }
+
+    if response.is_some() && !has_header(&headers, "accept") {
+        headers.push(("Accept".into(), "application/x-protobuf".into()));
     }
 
     for (k, v) in &headers {
@@ -172,6 +218,7 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
         HeaderValue::from_bytes(v.as_bytes()).map_err(|_| trf!("Invalid value in header {k}", "Valor inválido no cabeçalho {k}"))?;
     }
     let method = match request.method.trim() {
+        _ if request.protocol == Protocol::Grpc => "POST".to_owned(),
         "" => "GET".to_owned(),
         m => m.to_owned(),
     };
@@ -183,8 +230,28 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
         url,
         headers,
         payload,
+        response,
         warning: (!lenient.is_empty()).then(|| lenient.message()),
     })
+}
+
+fn proto_set<'a>(scope: &'a Scope, request: &Request) -> Result<&'a ProtoSet, String> {
+    let id = request.proto.set.ok_or(tr!("Choose the .proto files that describe the messages", "Escolha os arquivos .proto que descrevem as mensagens"))?;
+    let found = scope.protos.iter().find(|p| p.id == id).map(Arc::as_ref);
+    found.ok_or_else(|| tr!("The .proto files of this request are gone. Choose others.", "Os arquivos .proto desta request não existem mais. Escolha outros.").into())
+}
+
+/// Endereço do servidor gRPC, com as variáveis no lugar.
+pub fn server(scope: &Scope, request: &Request) -> Result<Url, String> {
+    build_url(scope, request, &mut Problems::default())
+}
+
+/// O que é preciso para perguntar ao servidor gRPC o que ele oferece.
+pub fn prepare_reflection(ws: &Workspace, request: &Request) -> Result<Prepared, String> {
+    let mut r = request.clone();
+    // O método e a mensagem ainda podem estar por escolher.
+    (r.proto.set, r.proto.method, r.body.text) = (None, "-".into(), String::new());
+    prepare(ws, &r)
 }
 
 fn build_url(scope: &Scope, request: &Request, problems: &mut Problems) -> Result<Url, String> {
@@ -237,6 +304,17 @@ fn build_url(scope: &Scope, request: &Request, problems: &mut Problems) -> Resul
     }
 
     let ws = request.protocol == Protocol::WebSocket;
+    if request.protocol == Protocol::Grpc {
+        // `grpc://` é comum em configurações, e servidores na 443 sempre usam TLS.
+        for (from, to) in [("grpcs://", "https://"), ("grpc://", "http://")] {
+            if let Some(rest) = text.strip_prefix(from) {
+                text = format!("{to}{rest}");
+            }
+        }
+        if !text.contains("://") && text.split('/').next().is_some_and(|host| host.ends_with(":443")) {
+            text.insert_str(0, "https://");
+        }
+    }
     if !text.contains("://") {
         text.insert_str(0, if ws { "ws://" } else { "http://" });
     }

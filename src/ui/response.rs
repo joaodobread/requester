@@ -23,6 +23,8 @@ const MAX_FORMAT: usize = 20 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Body,
+    /// De uma chamada gRPC com várias mensagens.
+    Messages,
     Headers,
     Sent,
     Tests,
@@ -88,6 +90,11 @@ pub struct ResponseState {
     /// Erro no script de depois: a resposta continua valendo.
     script_error: Option<String>,
     skipped: bool,
+    /// Ninguém vai mandar mais mensagens.
+    pub alone: bool,
+    /// Conversa gRPC em andamento, e se ela ainda aceita mensagens.
+    stream: bool,
+    sending: bool,
     request: Request,
     call: Option<Call>,
     warning: Option<String>,
@@ -110,7 +117,7 @@ pub struct ResponseState {
 
 pub fn idle(ui: &mut Ui, protocol: Protocol) {
     let text = match protocol {
-        Protocol::Http => trf!("The response shows up here. {} sends.", "A resposta aparece aqui. {} envia.", keys!("Enter")),
+        Protocol::Http | Protocol::Grpc => trf!("The response shows up here. {} sends.", "A resposta aparece aqui. {} envia.", keys!("Enter")),
         Protocol::WebSocket => trf!("Messages show up here. {} connects.", "As mensagens aparecem aqui. {} conecta.", keys!("Enter")),
     };
     let mark = if protocol == Protocol::WebSocket { icon::PLUGS_CONNECTED } else { icon::PAPER_PLANE_RIGHT };
@@ -130,6 +137,9 @@ impl ResponseState {
             tests: vec![],
             script_error: None,
             skipped: false,
+            alone: false,
+            stream: false,
+            sending: false,
             request,
             call: None,
             warning: None,
@@ -296,6 +306,10 @@ impl ResponseState {
                     self.closed = Some(reason);
                     over = true;
                 }
+                Ok(Event::Opened(sending)) => {
+                    (self.stream, self.sending, self.tab) = (true, sending, Tab::Messages);
+                }
+                Ok(Event::Note(e)) => self.warning = Some(e),
                 Ok(Event::Failed(e)) => {
                     self.error = Some(e);
                     over = true;
@@ -312,6 +326,7 @@ impl ResponseState {
         }
         if over {
             self.job = None;
+            self.sending = false;
             return Progress::Finished;
         }
         Progress::Waiting
@@ -354,8 +369,11 @@ impl ResponseState {
         }
     }
 
-    pub fn send_message(&mut self, text: &str, scope: &Scope) {
-        let open = self.request.protocol == Protocol::WebSocket && self.head.is_some();
+    /// Manda mais uma mensagem, se há uma conversa aberta.
+    pub fn send_message(&mut self, request: &Request, scope: &Scope) {
+        let open = self.sending || (self.request.protocol == Protocol::WebSocket && self.head.is_some());
+        let stripped = crate::jsonc::strip(&request.body.text);
+        let text = if request.protocol == Protocol::Grpc { stripped.as_ref() } else { &request.ws_message };
         if let Some(job) = self.job.as_ref().filter(|_| open && !text.is_empty()) {
             let mut problems = Problems::default();
             let resolved = scope.resolve(text, &mut problems);
@@ -377,6 +395,8 @@ impl ResponseState {
         let ct = self.content_type();
         let ext = [
             ("json", "json"),
+            ("grpc", "json"),
+            ("protobuf", "json"),
             ("html", "html"),
             ("xml", "xml"),
             ("csv", "csv"),
@@ -420,7 +440,7 @@ impl ResponseState {
         }
         if let Some(e) = &self.error {
             show_error(ui, e);
-            if self.head.is_none() {
+            if self.head.is_none() && self.messages.is_empty() {
                 self.show_console(ui);
                 return false;
             }
@@ -438,6 +458,11 @@ impl ResponseState {
         if let Some(w) = &self.waiting {
             let text = trf!("Sending {} first, to use the response…", "Enviando {} antes, para usar a resposta…", w.names);
             ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(pal(ui).muted)));
+            return false;
+        }
+        if self.head.is_none() && self.stream {
+            kit::line(ui);
+            self.show_messages(ui);
             return false;
         }
         let Some(head) = &self.head else {
@@ -467,6 +492,7 @@ impl ResponseState {
                     select::follow(ui);
                 });
             }
+            Tab::Messages => self.show_messages(ui),
             Tab::Tests => self.show_tests(ui),
             Tab::Console => self.show_console(ui),
             Tab::Body => self.show_body(ui, actions),
@@ -537,8 +563,12 @@ impl ResponseState {
                 }
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 0.0;
+                if self.stream {
+                    kit::tab_value(ui, &mut self.tab, Tab::Messages, tr!("Messages", "Mensagens"), &kit::count(self.messages.len()));
+                }
                 kit::tab_value(ui, &mut self.tab, Tab::Body, tr!("Response", "Resposta"), "");
-                kit::tab_value(ui, &mut self.tab, Tab::Headers, tr!("Headers", "Cabeçalhos"), &kit::count(h.headers.len()));
+                let headers = if self.request.protocol == Protocol::Grpc { tr!("Metadata", "Metadados") } else { tr!("Headers", "Cabeçalhos") };
+                kit::tab_value(ui, &mut self.tab, Tab::Headers, headers, &kit::count(h.headers.len()));
                 kit::tab_value(ui, &mut self.tab, Tab::Sent, tr!("Sent", "Enviado"), "").on_hover_text(tr!("What went out, with the variables resolved", "O que saiu, com as variáveis resolvidas"));
                 if !self.tests.is_empty() {
                     let total = self.tests.iter().filter(|t| t.status != Status::Skipped).count();
@@ -554,6 +584,11 @@ impl ResponseState {
             } else if self.script.is_some() {
                 let time = duration(self.started.elapsed());
                 ui.label(RichText::new(trf!("Running the script… {time}", "Rodando o script… {time}")).color(p.muted));
+            } else if self.job.is_some() && self.stream {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                ui.label(RichText::new(tr!("Open", "Aberta")).strong().color(p.green));
+                ui.label(RichText::new(duration(self.started.elapsed())).color(p.muted));
+                ui.label(RichText::new(trf!("{} messages", "{} mensagens", self.messages.len())).color(p.muted));
             } else if self.job.is_some() {
                 ui.label(RichText::new(trf!("Sending… {}", "Enviando… {}", duration(self.started.elapsed()))).color(p.muted));
             } else {
@@ -561,6 +596,18 @@ impl ResponseState {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                if self.sending {
+                    if kit::primary(ui, tr!("Send message", "Enviar mensagem")).on_hover_text(keys!("Enter")).clicked() {
+                        actions.push(Action::Send(self.request.id));
+                    }
+                    let tip = tr!("Tell the server there are no more messages", "Avisar ao servidor que não há mais mensagens");
+                    if ui.button(tr!("Finish", "Encerrar")).on_hover_text(tip).clicked()
+                        && let Some(job) = &self.job
+                    {
+                        self.sending = false;
+                        let _ = job.ws.send(WsCommand::Close);
+                    }
+                }
                 if self.head.is_none() {
                     return;
                 }
@@ -574,10 +621,10 @@ impl ResponseState {
                 }
                 if self.tab == Tab::Sent {
                     if let Some(call) = &self.call
-                        && icon_button(ui, icon::TERMINAL_WINDOW, tr!("Copy as cURL", "Copiar como cURL")).clicked()
+                        && icon_button(ui, icon::TERMINAL_WINDOW, if self.request.protocol == Protocol::Grpc { tr!("Copy as grpcurl", "Copiar como grpcurl") } else { tr!("Copy as cURL", "Copiar como cURL") }).clicked()
                     {
                         ui.ctx().copy_text(call.curl.clone());
-                        actions.push(Action::Toast(tr!("cURL copied", "cURL copiado").into()));
+                        actions.push(Action::Toast(tr!("Command copied", "Comando copiado").into()));
                     }
                     return;
                 }
@@ -588,7 +635,7 @@ impl ResponseState {
                     actions.push(Action::SaveBody(self.request.id));
                 }
                 if self.job.is_none()
-                    && self.request.protocol == Protocol::Http
+                    && self.request.protocol != Protocol::WebSocket
                     && icon_button(ui, icon::BOOKMARK_SIMPLE, tr!("Keep as example in the documentation, without tokens and passwords", "Guardar como exemplo na documentação, sem tokens nem senhas")).clicked()
                 {
                     actions.push(Action::KeepExamples(vec![self.request.id]));
@@ -778,13 +825,27 @@ impl ResponseState {
                         .show(ui)
                         .changed();
                     if kit::primary(ui, tr!("Send", "Enviar")).on_hover_text(keys!("Enter")).clicked() {
-                        self.send_message(&req.ws_message, scope);
+                        self.send_message(req, scope);
                     }
                 });
             });
         }
+        self.show_messages(ui);
+        changed
+    }
+}
+
+impl ResponseState {
+    fn show_messages(&self, ui: &mut Ui) {
+        const SHOWN: usize = 500;
+        let p = pal(ui);
         ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            for m in &self.messages {
+            // Só as últimas: uma conversa pode ter dezenas de milhares.
+            let hidden = self.messages.len().saturating_sub(SHOWN);
+            if hidden > 0 {
+                kit::help(ui, &trf!("{hidden} earlier messages are not shown", "{hidden} mensagens anteriores não aparecem"));
+            }
+            for m in &self.messages[hidden..] {
                 ui.horizontal_top(|ui| {
                     ui.label(RichText::new(m.at.format("%H:%M:%S%.3f").to_string()).small().color(p.muted));
                     let (arrow, color) = match m.direction {
@@ -800,7 +861,6 @@ impl ResponseState {
             }
             select::follow(ui);
         });
-        changed
     }
 }
 

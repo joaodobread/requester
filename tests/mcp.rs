@@ -1,5 +1,7 @@
 //! A LLM cria, lê, altera e envia, com o app fechado, aberto e pelo executável.
 
+mod support;
+
 use requester::mcp::{Server, lock, serve};
 use requester::model::*;
 use requester::ui::App;
@@ -169,6 +171,45 @@ fn scenario(s: &Server, read: &dyn Fn() -> Workspace) {
         assert!(e.contains(text), "{tool}: {e}");
     }
     assert_eq!(read(), before);
+}
+
+#[test]
+fn calls_a_grpc_server() {
+    let dir = data(&sample("http://h"));
+    let s = Server::new(dir.0.clone());
+    let address = support::server(support::Reflection::V1);
+    let off = support::server(support::Reflection::Off);
+    let made = ok(&s, "create_request", json!({"name": "Pedido", "method": "gRPC", "url": address, "headers": {"x-quem": "ana"}}));
+    assert_eq!(made["method"], "gRPC", "{made}");
+    let list = ok(&s, "list_grpc_methods", json!({"request": "Pedido"}));
+    assert!(list.as_str().unwrap().contains("loja.v1.Pedidos/Acompanhar (loja.v1.Busca) -> loja.v1.Pedido [server stream]"), "{list}");
+    let one = ok(&s, "list_grpc_methods", json!({"request": "Pedido", "method": "loja.v1.Pedidos/Buscar"}));
+    assert_eq!(one["example"], json!({"codigo": "", "quantos": 0}), "{one}");
+    let seen = ok(&s, "update_request", json!({"request": "Pedido", "proto": {"method": "loja.v1.Pedidos/Buscar"}, "body": {"type": "json", "content": {"codigo": "k"}}}));
+    assert_eq!((&seen["proto"]["method"], &seen["method"]), (&json!("loja.v1.Pedidos/Buscar"), &json!("gRPC")), "{seen}");
+    let sent = ok(&s, "send_request", json!({"request": "Pedido"}));
+    assert_eq!(sent["status"], 0, "{sent}");
+    assert!(sent["body"].as_str().unwrap().contains("\"codigo\":\"k\""), "{sent}");
+    // Uma conversa termina sozinha: não há quem a encerre.
+    ok(&s, "update_request", json!({"request": "Pedido", "proto": {"method": "loja.v1.Pedidos/Conversar"}, "body": {"content": {"texto": "oi"}}}));
+    let sent = ok(&s, "send_request", json!({"request": "Pedido", "timeout_seconds": 10}));
+    assert!(sent["timed_out"].is_null() && sent["body"].as_str().unwrap().contains("OI"), "{sent}");
+
+    // Sem reflexão, com os arquivos.
+    ok(&s, "update_request", json!({"request": "Pedido", "url": off}));
+    assert!(err(&s, "list_grpc_methods", json!({"request": "Pedido"})).contains(".proto"));
+    let files = dir.0.join("protos/comum");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("dinheiro.proto"), support::DINHEIRO).unwrap();
+    std::fs::write(dir.0.join("protos/loja.proto"), support::LOJA).unwrap();
+    let a = requester::ui::llm::read_files("import_collection", &json!({"file": dir.0.join("protos")})).unwrap();
+    let got = ok(&s, "import_collection", a);
+    assert_eq!(got["proto_files"], json!(["protos"]), "{got}");
+    assert!(err(&s, "update_request", json!({"request": "Pedido", "proto": {"files": "x"}})).contains("protos"));
+    ok(&s, "update_request", json!({"request": "Pedido", "proto": {"files": "protos", "method": "loja.v1.Pedidos/Buscar"}, "body": {"content": {"codigo": "w"}}}));
+    assert_eq!(ok(&s, "send_request", json!({"request": "Pedido"}))["status"], 0);
+    // Voltar para HTTP.
+    assert_eq!(ok(&s, "update_request", json!({"request": "Pedido", "method": "GET", "url": "https://h"}))["method"], "GET");
 }
 
 #[test]

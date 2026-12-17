@@ -362,6 +362,10 @@ fn export_node(n: &Node) -> Value {
             put_scripts(&mut v, &f.scripts);
             v
         }
+        Node::Request(r) if r.protocol == Protocol::Grpc => {
+            let url = format!("{}/{}", r.url.trim_end_matches('/'), r.proto.method);
+            export_request(&Request { url, method: "POST".into(), ..(**r).clone() })
+        }
         Node::Request(r) => export_request(r),
     }
 }
@@ -390,9 +394,11 @@ fn export_request(r: &Request) -> Value {
     let b = &r.body;
     let raw = |language: &str| json!({"mode": "raw", "raw": b.text, "options": {"raw": {"language": language}}});
     let mut headers = export_pairs(&r.headers);
-    let body = match b.mode {
+    // O formato do Postman não tem gRPC nem Protobuf: a mensagem vai como JSON.
+    let mode = if r.protocol == Protocol::Grpc { BodyMode::Json } else { b.mode };
+    let body = match mode {
         BodyMode::None => Value::Null,
-        BodyMode::Json => raw("json"),
+        BodyMode::Json | BodyMode::Protobuf => raw("json"),
         BodyMode::Xml => raw("xml"),
         BodyMode::Text => raw("text"),
         BodyMode::Form => json!({"mode": "urlencoded", "urlencoded": export_pairs(&b.form)}),
@@ -510,6 +516,10 @@ mod tests {
             let mut b = b.clone();
             b.id = a.id;
             b.headers.clear();
+            if a.body.mode == BodyMode::Protobuf {
+                assert_eq!(b.body.mode, BodyMode::Json);
+                b.body.mode = BodyMode::Protobuf;
+            }
             assert_eq!(a, &b);
         }
     }

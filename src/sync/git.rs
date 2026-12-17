@@ -114,7 +114,7 @@ impl Repo {
         for line in tree.split(|b| *b == 0).filter(|l| !l.is_empty()) {
             let line = String::from_utf8_lossy(line);
             let Some((meta, path)) = line.split_once('\t') else { continue };
-            let ours = ["requests/", "folders/", "environments/", "suites/"].iter().any(|p| path.starts_with(p)) || !path.contains('/');
+            let ours = ["requests/", "folders/", "environments/", "suites/", "protos/"].iter().any(|p| path.starts_with(p)) || !path.contains('/');
             if let ([_, "blob", oid], true) = (&meta.split(' ').collect::<Vec<_>>()[..], ours && path.ends_with(".json")) {
                 entries.push((oid.to_string(), path.to_owned()));
             }

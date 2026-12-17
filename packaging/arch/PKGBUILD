@@ -3,7 +3,7 @@
 pkgname=requester
 pkgver=0.1.0
 pkgrel=1
-pkgdesc='Native API client for HTTP, GraphQL, SSE and WebSocket'
+pkgdesc='Native API client for HTTP, GraphQL, gRPC, SSE and WebSocket'
 arch=('x86_64')
 url='https://github.com/joaodobread/requester'
 license=('MIT')

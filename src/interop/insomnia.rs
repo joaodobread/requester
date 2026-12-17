@@ -182,6 +182,25 @@ fn scripts(v: &Value) -> Scripts {
     Scripts { pre: pick("preRequestScript", "preRequest"), post: pick("afterResponseScript", "afterResponse") }
 }
 
+/// Os .proto do Insomnia não vêm: sem eles, o servidor diz quais são os tipos.
+fn grpc(v: &Value, lost: &mut Lost) -> Request {
+    let body = if v["body"]["text"].is_string() { &v["body"]["text"] } else { &v["body"] };
+    let mut out = Request {
+        name: text(&v["name"]),
+        protocol: Protocol::Grpc,
+        url: template(&text(&v["url"]), lost),
+        description: text(if v["description"].is_string() { &v["description"] } else { &v["meta"]["description"] }),
+        headers: pairs(&v["metadata"], lost),
+        ..Default::default()
+    };
+    out.proto.method = text(&v["protoMethodName"]).trim_start_matches('/').to_owned();
+    out.body.text = template(body.as_str().unwrap_or_default(), lost);
+    if v["protoFileId"].as_str().is_some_and(|id| !id.is_empty()) {
+        lost.insert(tr!(".proto files (import them in the gRPC request)", "arquivos .proto (importe-os na request gRPC)").into());
+    }
+    out
+}
+
 fn request(v: &Value, lost: &mut Lost) -> Request {
     let mut out = Request {
         name: text(&v["name"]),
@@ -321,10 +340,7 @@ fn v4_children(all: &[Value], parent: &Value, lost: &mut Lost, depth: usize) -> 
                 ..Default::default()
             })),
             "request" | "websocket_request" => Some(Node::Request(Box::new(request(r, lost)))),
-            "grpc_request" => {
-                lost.insert("gRPC".into());
-                None
-            }
+            "grpc_request" => Some(Node::Request(Box::new(grpc(r, lost)))),
             _ => None,
         })
         .collect()
@@ -450,6 +466,24 @@ impl Export<'_> {
 
     fn request(&mut self, r: &Request, parent: &str, at: usize) {
         let ws = r.protocol == Protocol::WebSocket;
+        if r.protocol == Protocol::Grpc {
+            if r.proto.set.is_some() {
+                self.lost.insert(tr!("the .proto files of gRPC requests", "os arquivos .proto das requests gRPC").into());
+            }
+            if r.scripts.count() > 0 || !r.checks.is_empty() {
+                self.lost.insert(tr!("scripts and tests of gRPC requests", "scripts e testes das requests gRPC").into());
+            }
+            let mut v = json!({
+                "_id": id("greq", r.id), "_type": "grpc_request", "parentId": parent, "name": r.name, "description": r.description,
+                "url": self.template(&r.url), "metadata": self.pairs(&r.headers), "metaSortKey": at,
+                "body": {"text": self.template(&crate::jsonc::strip(&r.body.text))},
+            });
+            if !r.proto.method.is_empty() {
+                v["protoMethodName"] = format!("/{}", r.proto.method).into();
+            }
+            self.out.push(v);
+            return;
+        }
         let request = id(if ws { "ws-req" } else { "req" }, r.id);
         let names = urlparts::path_param_names(&r.url);
         let named: Vec<KeyValue> = r.path_params.iter().filter(|p| names.contains(&p.key)).cloned().collect();
@@ -522,6 +556,10 @@ impl Export<'_> {
                     doc["operationName"] = b.graphql_operation.clone().into();
                 }
                 json!({"mimeType": "application/graphql", "text": doc.to_string()})
+            }
+            BodyMode::Protobuf => {
+                self.lost.insert(tr!("Protobuf bodies (kept as JSON)", "corpos Protobuf (ficaram em JSON)").into());
+                json!({"mimeType": "application/json", "text": self.template(&crate::jsonc::strip(&b.text))})
             }
             BodyMode::Binary => json!({"mimeType": mime, "fileName": self.template(&b.file)}),
         }

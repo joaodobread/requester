@@ -51,6 +51,7 @@ struct Row {
 pub fn tag(r: &Request) -> String {
     match (r.protocol, r.body.mode) {
         (Protocol::WebSocket, _) => "WS".into(),
+        (Protocol::Grpc, _) => "gRPC".into(),
         (_, BodyMode::GraphQl) => "GQL".into(),
         _ => short(&r.method),
     }
@@ -65,7 +66,7 @@ pub fn short(method: &str) -> String {
 }
 
 pub fn tag_color(r: &Request, p: &Palette) -> Color32 {
-    let special = r.protocol == Protocol::WebSocket || r.body.mode == BodyMode::GraphQl;
+    let special = r.protocol != Protocol::Http || r.body.mode == BodyMode::GraphQl;
     if special { p.purple } else { p.method(&r.method) }
 }
 

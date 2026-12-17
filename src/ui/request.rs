@@ -2,7 +2,7 @@ use super::kit::{self, icon, icon_button};
 use super::call::Call;
 use super::highlight::{Syntax, check_json, format_json};
 use super::widgets::{VarEdit, eye_button, kv_table, named, notes, pal};
-use super::{Action, PickTarget, graphql};
+use super::{Action, PickTarget, graphql, proto};
 use crate::answers::{Answer, CALL};
 use crate::checks::{self, Check, Kind, Op};
 use crate::curl;
@@ -76,10 +76,12 @@ pub fn show(
     inherited: &Inherited,
     preview: Option<(&Result<Call, String>, Option<&str>)>,
     gql: &mut graphql::State,
+    grpc: &mut proto::State,
     actions: &mut Vec<Action>,
 ) -> bool {
     let id = Id::new(("request", req.id));
     let ws = req.protocol == Protocol::WebSocket;
+    let is_grpc = req.protocol == Protocol::Grpc;
     let mut changed = false;
 
     ui.horizontal(|ui| {
@@ -93,7 +95,8 @@ pub fn show(
             if ui.add_enabled_ui(inherited.unsaved, |ui| kit::action(ui, icon::FLOPPY_DISK, tr!("Save", "Salvar"))).inner.on_hover_text(keys!("S")).clicked() {
                 actions.push(Action::Save(req.id));
             }
-            if !ws && kit::action(ui, icon::COPY, tr!("Copy cURL", "Copiar cURL")).on_hover_text(tr!("With the variables already resolved", "Com as variáveis já resolvidas")).clicked() {
+            let copy = if is_grpc { tr!("Copy grpcurl", "Copiar grpcurl") } else { tr!("Copy cURL", "Copiar cURL") };
+            if !ws && kit::action(ui, icon::COPY, copy).on_hover_text(tr!("With the variables already resolved", "Com as variáveis já resolvidas")).clicked() {
                 actions.push(Action::CopyCurl(req.id));
             }
         });
@@ -105,18 +108,26 @@ pub fn show(
     if ws && matches!(tab, Tab::Body | Tab::Tests | Tab::Preview) {
         *tab = Tab::Params;
     }
+    if is_grpc && *tab == Tab::Params {
+        *tab = Tab::Body;
+    }
     let count = |list: &[KeyValue]| list.iter().filter(|p| p.enabled && !p.is_blank()).count();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         let named = urlparts::path_param_names(&req.url).len();
-        kit::tab_value(ui, tab, Tab::Params, tr!("Params", "Parâmetros"), &kit::count(count(&req.params) + named));
-        kit::tab_value(ui, tab, Tab::Headers, tr!("Headers", "Cabeçalhos"), &kit::count(count(&req.headers)));
+        if is_grpc {
+            kit::tab_value(ui, tab, Tab::Body, tr!("Message", "Mensagem"), "");
+        } else {
+            kit::tab_value(ui, tab, Tab::Params, tr!("Params", "Parâmetros"), &kit::count(count(&req.params) + named));
+        }
+        let headers = if is_grpc { tr!("Metadata", "Metadados") } else { tr!("Headers", "Cabeçalhos") };
+        kit::tab_value(ui, tab, Tab::Headers, headers, &kit::count(count(&req.headers)));
         let auth = match req.auth.kind {
             AuthKind::Inherit | AuthKind::None => "",
             k => kind_label(k),
         };
         kit::tab_value(ui, tab, Tab::Auth, tr!("Auth", "Autenticação"), auth);
-        if !ws {
+        if !ws && !is_grpc {
             let mode = if req.body.mode == BodyMode::None { "" } else { req.body.mode.label() };
             kit::tab_value(ui, tab, Tab::Body, tr!("Body", "Corpo"), mode);
         }
@@ -131,9 +142,12 @@ pub fn show(
     });
     kit::line(ui);
 
+    if *tab == Tab::Body && is_grpc {
+        return changed | proto::show(ui, id, req, scope, grpc, actions);
+    }
     if *tab == Tab::Body && req.body.mode == BodyMode::GraphQl {
         // O explorador e o editor têm cada um a própria rolagem.
-        return changed | body(ui, id, req, scope, gql, actions);
+        return changed | body(ui, id, req, scope, gql, grpc, actions);
     }
     // Identidade por aba: cada uma mantém a própria rolagem.
     egui::ScrollArea::vertical().id_salt((id, *tab as u8)).auto_shrink([false, false]).show(ui, |ui| match tab {
@@ -147,14 +161,14 @@ pub fn show(
                 ui.label(RichText::new(&inherited.auth).color(pal(ui).muted));
             }
         }
-        Tab::Body => changed |= body(ui, id, req, scope, gql, actions),
+        Tab::Body => changed |= body(ui, id, req, scope, gql, grpc, actions),
         Tab::Scripts => {
             if let Some(note) = &inherited.scripts {
                 ui.label(RichText::new(note).small().color(pal(ui).muted));
             }
             changed |= scripts_editor(ui, id.with("scripts"), &mut req.scripts, !ws, scope);
         }
-        Tab::Tests => changed |= checks_editor(ui, id.with("checks"), &mut req.checks, inherited.answer.as_deref(), scope),
+        Tab::Tests => changed |= checks_editor(ui, id.with("checks"), &mut req.checks, is_grpc, inherited.answer.as_deref(), scope),
         Tab::Preview => {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr!("What will be sent. Nothing goes out until you send it.", "O que será enviado. Nada sai até você enviar.")).small().color(pal(ui).muted));
@@ -180,7 +194,7 @@ pub fn show(
     changed
 }
 
-fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Answer>, scope: &Scope) -> bool {
+fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, grpc: bool, answer: Option<&Answer>, scope: &Scope) -> bool {
     let p = pal(ui);
     let mut changed = false;
     let mut remove = None;
@@ -228,6 +242,7 @@ fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Ans
             let rest = ui.available_width() - 52.0;
             if c.op.has_value() {
                 let example = match kind {
+                    Kind::Status if grpc => tr!("0 is OK", "0 é OK"),
                     Kind::Status => tr!("200 or 2xx", "200 ou 2xx"),
                     Kind::Time => "500",
                     _ => tr!("Value", "Valor"),
@@ -250,7 +265,7 @@ fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Ans
     ui.horizontal(|ui| {
         if kit::action(ui, icon::PLUS, tr!("Add test", "Adicionar teste")).clicked() {
             list.push(match list.iter().any(|c| c.key == "status") {
-                false => Check::new("status", Op::Equals, "200"),
+                false => Check::new("status", Op::Equals, if grpc { "0" } else { "200" }),
                 true => Check::new("$.", Op::Exists, ""),
             });
             changed = true;
@@ -386,12 +401,16 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
 
     ui.horizontal(|ui| {
         let ws = req.protocol == Protocol::WebSocket;
-        let label = if ws { "WebSocket".to_owned() } else { req.method.clone() };
-        let color = if ws { p.purple } else { p.method(&req.method) };
+        let is_grpc = req.protocol == Protocol::Grpc;
+        let (label, color) = match req.protocol {
+            Protocol::WebSocket => ("WebSocket".to_owned(), p.purple),
+            Protocol::Grpc => ("gRPC".to_owned(), p.purple),
+            Protocol::Http => (req.method.clone(), p.method(&req.method)),
+        };
         kit::combo(id.with("metodo"), RichText::new(label).strong().color(color), 104.0)
             .show_ui(ui, |ui| {
                 for m in METHODS {
-                    let on = !ws && req.method == m;
+                    let on = !ws && !is_grpc && req.method == m;
                     if kit::choice(ui, on, RichText::new(m).color(p.method(m))).clicked() {
                         req.method = m.into();
                         req.protocol = Protocol::Http;
@@ -400,6 +419,10 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
                 }
                 if kit::choice(ui, ws, RichText::new("WebSocket").color(p.purple)).clicked() {
                     req.protocol = Protocol::WebSocket;
+                    changed = true;
+                }
+                if kit::choice(ui, is_grpc, RichText::new("gRPC").color(p.purple)).clicked() {
+                    req.protocol = Protocol::Grpc;
                     changed = true;
                 }
                 ui.separator();
@@ -412,7 +435,7 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
                 }
             });
 
-        let example = if ws { tr!("wss://example.com/socket", "wss://exemplo.com/socket") } else { tr!("https://api.example.com/users/:id  or paste a cURL", "https://api.exemplo.com/users/:id  ou cole um cURL") };
+        let example = if is_grpc { "localhost:50051" } else if ws { tr!("wss://example.com/socket", "wss://exemplo.com/socket") } else { tr!("https://api.example.com/users/:id  or paste a cURL", "https://api.exemplo.com/users/:id  ou cole um cURL") };
         let width = ui.available_width() - 122.0;
         let url = VarEdit::line(&mut req.url, scope, url_id, example).syntax(Syntax::Url).width(width).label("URL").show(ui);
         if url.changed() {
@@ -420,6 +443,8 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
             let lower = req.url.trim_start().to_lowercase();
             if lower.starts_with("ws://") || lower.starts_with("wss://") {
                 req.protocol = Protocol::WebSocket;
+            } else if lower.starts_with("grpc://") || lower.starts_with("grpcs://") {
+                req.protocol = Protocol::Grpc;
             }
             urlparts::params_from_url(req);
             urlparts::sync_path_params(req);
@@ -530,7 +555,7 @@ pub fn auth_editor(ui: &mut Ui, id: Id, auth: &mut Auth, scope: &Scope) -> bool 
     changed
 }
 
-fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, gql: &mut graphql::State, actions: &mut Vec<Action>) -> bool {
+fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, gql: &mut graphql::State, grpc: &mut proto::State, actions: &mut Vec<Action>) -> bool {
     let p = pal(ui);
     let b = &mut req.body;
     let before = b.mode;
@@ -564,7 +589,7 @@ fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, gql: &mut graphql
     });
     if before != b.mode {
         changed = true;
-        if b.mode == BodyMode::GraphQl && req.method == "GET" {
+        if matches!(b.mode, BodyMode::GraphQl | BodyMode::Protobuf) && req.method == "GET" {
             req.method = "POST".into();
         }
     }
@@ -584,6 +609,7 @@ fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, gql: &mut graphql
         }
         BodyMode::Form => changed |= kv_table(ui, id.with("form"), &mut b.form, scope, (tr!("Field", "Campo"), tr!("Value", "Valor"))),
         BodyMode::Multipart => changed |= multipart(ui, id.with("multipart"), req.id, &mut b.multipart, scope, actions),
+        BodyMode::Protobuf => changed |= proto::body(ui, id, req, scope, grpc, actions),
         BodyMode::GraphQl => changed |= graphql::show(ui, id, req, scope, gql, actions),
         BodyMode::Binary => {
             ui.horizontal(|ui| {

@@ -313,7 +313,7 @@ pub fn logo(ui: &mut Ui, size: f32) -> Response {
 pub fn kind_color(p: &Palette, icon: &str) -> Color32 {
     match icon {
         icon::GLOBE => p.green,
-        icon::GRAPH | icon::PLUGS_CONNECTED => p.purple,
+        icon::GRAPH | icon::PLUGS_CONNECTED | icon::SHARE_NETWORK => p.purple,
         icon::FOLDER => p.accent,
         icon::BRACKETS_CURLY => p.known,
         icon::FLASK => p.blue,

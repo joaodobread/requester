@@ -5,6 +5,7 @@ mod create;
 mod dialogs;
 mod docs;
 mod graphql;
+mod proto;
 mod highlight;
 mod kit;
 pub mod llm;
@@ -28,6 +29,7 @@ use crate::graphql::Schema;
 use crate::interop::{self, Bundle, insomnia, postman};
 use crate::model::*;
 use crate::answers::Answer;
+use crate::proto::{ProtoSet, files};
 use crate::prepare::{Payload, Prepared, needs, prepare, prepare_with};
 use crate::script::{self, Input, Outcome, Phase, ScriptJob, Session};
 use crate::storage::{Storage, write_private};
@@ -51,6 +53,12 @@ pub(crate) enum NewKind {
     Http,
     GraphQl,
     WebSocket,
+    Grpc,
+}
+
+/// Nome de uma request gRPC antes de escolher o método.
+pub(crate) fn grpc_name() -> &'static str {
+    tr!("New gRPC request", "Nova request gRPC")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,6 +140,12 @@ pub(crate) enum Action {
     /// Gera de novo os valores da prévia.
     RefreshPreview,
     LoadSchema(Uuid),
+    /// Pergunta ao servidor gRPC o que ele oferece.
+    LoadMethods(Uuid),
+    /// Com uma request, ela passa a usar os arquivos.
+    PickProtos { folder: bool, request: Option<Uuid> },
+    Protos,
+    DeleteProto(Uuid),
 }
 
 enum FileEvent {
@@ -142,6 +156,8 @@ enum FileEvent {
     Picked(PickTarget, PathBuf),
     /// Schema de um endereço, do servidor ou guardado.
     Schema(String, Result<Schema, String>),
+    Methods(String, Result<(), String>),
+    Protos(Option<Uuid>, Result<(ProtoSet, Option<String>), String>),
 }
 
 struct Toast {
@@ -178,6 +194,7 @@ pub struct App {
     run: Option<suites::Run>,
     preview: Option<Preview>,
     graphql: graphql::State,
+    proto: proto::State,
 }
 
 impl App {
@@ -203,7 +220,9 @@ impl App {
             run: None,
             preview: None,
             graphql: Default::default(),
+            proto: Default::default(),
         };
+        app.ws.servers.keep_in(dir.join("schemas"));
         set_lang(app.ws.settings.language);
         if let Some(notice) = loaded.notice {
             app.toast(notice, true);
@@ -326,6 +345,9 @@ impl App {
             match event {
                 FileEvent::Import(_) => {}
                 FileEvent::Schema(address, result) => self.graphql.loaded(address, result),
+                FileEvent::Methods(address, result) => self.proto.loaded(address, result),
+                FileEvent::Protos(request, Ok((set, warning))) => self.add_protos(request, set, warning),
+                FileEvent::Protos(_, Err(e)) => self.toast(trf!("Could not import the .proto files: {e}", "Não foi possível importar os arquivos .proto: {e}"), true),
                 FileEvent::Downloaded(result) => match result {
                     Ok(imported) => {
                         self.toast(imported.summary(), false);
@@ -540,7 +562,7 @@ impl App {
                 self.refresh_preview(&req, &scope);
             }
             let preview = self.preview.as_ref().map(|p| (&p.call, p.problem.as_deref()));
-            changed |= request::show(ui, &mut req, &scope, &mut self.request_tab, busy, &inherited, preview, &mut self.graphql, actions);
+            changed |= request::show(ui, &mut req, &scope, &mut self.request_tab, busy, &inherited, preview, &mut self.graphql, &mut self.proto, actions);
         });
         if changed {
             self.ws.edit(req);
@@ -733,11 +755,14 @@ impl App {
     }
 
     fn drop_files(&mut self, ctx: &egui::Context) {
-        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
-            if let Some(path) = f.path {
-                let _ = self.files.0.send(FileEvent::Import(std::fs::read_to_string(&path).map_err(|e| e.to_string())));
-                ctx.request_repaint();
-            }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        let (protos, others): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| p.is_dir() || is_proto(p));
+        if !protos.is_empty() {
+            self.read_protos(ctx, protos, None);
+        }
+        for path in others {
+            let _ = self.files.0.send(FileEvent::Import(std::fs::read_to_string(&path).map_err(|e| e.to_string())));
+            ctx.request_repaint();
         }
     }
 
@@ -810,6 +835,12 @@ impl App {
                     NewKind::WebSocket => {
                         r.name = tr!("New WebSocket", "Novo WebSocket").into();
                         r.protocol = Protocol::WebSocket;
+                    }
+                    NewKind::Grpc => {
+                        r.name = grpc_name().into();
+                        r.method = "POST".into();
+                        r.protocol = Protocol::Grpc;
+                        self.request_tab = request::Tab::Body;
                     }
                 }
                 self.insert_request(parent, r);
@@ -939,7 +970,11 @@ impl App {
                 match prepare(&self.ws, r) {
                     Ok(p) => {
                         ctx.copy_text(curl::generate(&p));
-                        self.toast(tr!("cURL copied, with the variables already resolved", "cURL copiado, com as variáveis já resolvidas"), false);
+                        let text = match p.protocol {
+                            Protocol::Grpc => tr!("grpcurl command copied, with the variables already resolved", "Comando do grpcurl copiado, com as variáveis já resolvidas"),
+                            _ => tr!("cURL copied, with the variables already resolved", "cURL copiado, com as variáveis já resolvidas"),
+                        };
+                        self.toast(text, false);
                     }
                     Err(e) => self.toast(trf!("Could not generate the cURL: {e}", "Não foi possível gerar o cURL: {e}"), true),
                 }
@@ -956,10 +991,14 @@ impl App {
                 self.engine.spawn(async move {
                     let dialog = rfd::AsyncFileDialog::new()
                         .set_title(tr!("Import", "Importar"))
-                        .add_filter(tr!("Collections and environments", "Coleções e ambientes"), &["json", "yaml", "yml", "txt", "sh"]);
+                        .add_filter(tr!("Collections and environments", "Coleções e ambientes"), &["json", "yaml", "yml", "txt", "sh", "proto"]);
                     if let Some(f) = dialog.pick_file().await {
-                        let text = tokio::fs::read_to_string(f.path()).await.map_err(|e| e.to_string());
-                        let _ = tx.send(FileEvent::Import(text));
+                        let event = if is_proto(f.path()) {
+                            FileEvent::Protos(None, files::read(&[f.path().to_owned()]))
+                        } else {
+                            FileEvent::Import(tokio::fs::read_to_string(f.path()).await.map_err(|e| e.to_string()))
+                        };
+                        let _ = tx.send(event);
                         ctx.request_repaint();
                     }
                 });
@@ -995,12 +1034,14 @@ impl App {
             Action::ExportBundle(None) => {
                 let mut b = Bundle::new(self.ws.items.clone(), self.ws.environments.clone(), self.ws.globals.clone());
                 b.suites = self.ws.suites.clone();
+                b.protos = self.ws.protos.clone();
                 self.save_json(ctx, "requester.json".into(), &b);
             }
             Action::ExportBundle(Some(id)) => {
                 if let Some(node) = self.ws.node(id).cloned() {
                     let name = format!("{}.requester.json", file_name(node.name()));
-                    self.save_json(ctx, name, &Bundle::new(vec![node], vec![], vec![]));
+                    let protos = self.ws.protos_of(&node);
+                    self.save_json(ctx, name, &Bundle { protos, ..Bundle::new(vec![node], vec![], vec![]) });
                 }
             }
             Action::ExportPostman(id) => {
@@ -1123,6 +1164,28 @@ impl App {
             Action::StopTests => self.stop_run(),
             Action::RefreshPreview => self.preview = None,
             Action::LoadSchema(id) => self.load_schema(ctx, id),
+            Action::LoadMethods(id) => self.load_methods(ctx, id),
+            Action::PickProtos { folder, request } => {
+                let (tx, ctx) = (self.files.0.clone(), ctx.clone());
+                self.engine.spawn(async move {
+                    let dialog = rfd::AsyncFileDialog::new().set_title(tr!("Import .proto files", "Importar arquivos .proto"));
+                    let picked = if folder {
+                        dialog.pick_folder().await.map(|f| vec![f])
+                    } else {
+                        dialog.add_filter("Protobuf", &["proto"]).pick_files().await
+                    };
+                    if let Some(list) = picked {
+                        let paths: Vec<_> = list.iter().map(|f| f.path().to_owned()).collect();
+                        let _ = tx.send(FileEvent::Protos(request, files::read(&paths)));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Action::Protos => self.dialog = Dialog::Protos,
+            Action::DeleteProto(id) => {
+                self.ws.protos.retain(|p| p.id != id);
+                self.touch();
+            }
         }
     }
 
@@ -1141,6 +1204,56 @@ impl App {
                 ctx.request_repaint();
             }
         });
+    }
+
+    pub(crate) fn load_methods(&mut self, ctx: &egui::Context, id: Uuid) {
+        let Some(request) = self.ws.current(id) else { return };
+        let prepared = match crate::prepare::prepare_reflection(&self.ws, request) {
+            Ok(p) => p,
+            Err(e) => return self.toast(e, true),
+        };
+        let address = crate::proto::address(&prepared.url);
+        if !self.proto.start(&address) {
+            return;
+        }
+        let (tx, ctx) = (self.files.0.clone(), ctx.clone());
+        self.engine.fetcher(&self.ws.settings).reflect(prepared, self.ws.servers.clone(), move |result| {
+            let _ = tx.send(FileEvent::Methods(address, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn read_protos(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, request: Option<Uuid>) {
+        let (tx, ctx) = (self.files.0.clone(), ctx.clone());
+        self.engine.spawn(async move {
+            let _ = tx.send(FileEvent::Protos(request, files::read(&paths)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Com o mesmo nome, os arquivos são trocados e quem os usa continua usando.
+    pub(crate) fn add_protos(&mut self, request: Option<Uuid>, mut set: ProtoSet, warning: Option<String>) {
+        let services = set.schema().map_or(0, |s| s.services.len());
+        let text = trf!("“{}” imported: {}", "“{}” importado: {}", set.name, set.summary(services));
+        match self.ws.protos.iter_mut().find(|p| p.name == set.name) {
+            Some(old) => {
+                set.id = old.id;
+                *old = Arc::new(set.clone());
+            }
+            None => self.ws.protos.push(Arc::new(set.clone())),
+        }
+        // Importados de outro lugar, servem à request aberta se ela ainda não tem de onde tirar os tipos.
+        let waiting = |r: &&Request| r.proto.set.is_none() && (r.protocol == Protocol::Grpc || r.body.mode == BodyMode::Protobuf);
+        let target = request.or_else(|| self.ws.active_tab.filter(|id| self.ws.current(*id).filter(waiting).is_some()));
+        if let Some(mut r) = target.and_then(|id| self.ws.current(id)).cloned() {
+            r.proto.set = Some(set.id);
+            self.ws.edit(r);
+        }
+        self.touch();
+        self.toast(text, false);
+        if let Some(w) = warning {
+            self.toast(w, true);
+        }
     }
 
     fn load_schema(&mut self, ctx: &egui::Context, id: Uuid) {
@@ -1259,16 +1372,23 @@ impl App {
     }
 
     fn send(&mut self, ctx: &egui::Context, id: Uuid) {
+        self.send_as(ctx, id, false);
+    }
+
+    /// `alone`: ninguém está olhando, então uma chamada gRPC precisa terminar sozinha.
+    fn send_as(&mut self, ctx: &egui::Context, id: Uuid, alone: bool) {
         let Some(request) = self.ws.current(id).cloned() else { return };
         if let Some(state) = self.responses.get_mut(&id).filter(|s| s.busy()) {
-            // Em um WebSocket aberto, "enviar" manda a mensagem.
-            state.send_message(&request.ws_message, &Scope::for_node(&self.ws, Some(id)));
+            // Com a conversa aberta, "enviar" manda a mensagem.
+            state.send_message(&request, &Scope::for_node(&self.ws, Some(id)));
             return;
         }
         let session = Session::new(&self.ws, id);
         let sources = script::sources(&self.ws, &request, Phase::Pre);
         if sources.is_empty() {
-            self.responses.insert(id, ResponseState::new(request.clone(), session));
+            let mut state = ResponseState::new(request.clone(), session);
+            state.alone = alone;
+            self.responses.insert(id, state);
             self.launch(ctx, id, request);
             return;
         }
@@ -1278,6 +1398,7 @@ impl App {
             input.cookies = self.engine.cookies(&p.url).into_iter().collect();
         }
         let mut state = ResponseState::new(request, session);
+        state.alone = alone;
         state.run_script(Phase::Pre, self.script_job(ctx, input));
         self.responses.insert(id, state);
     }
@@ -1304,7 +1425,10 @@ impl App {
             return self.send_first(ctx, id, request, needs);
         }
         match prepare_with(&scope, &request, &auth) {
-            Ok(prepared) => {
+            Ok(mut prepared) => {
+                if let Payload::Grpc(g) = &mut prepared.payload {
+                    g.once = state.alone;
+                }
                 let call = Call::new(&prepared, self.engine.automatic(&prepared, &self.ws.settings));
                 let warning = prepared.warning.clone();
                 let sent = as_sent(&request, &prepared);
@@ -1339,7 +1463,7 @@ impl App {
         state.wait(request, needs.clone(), names);
         for need in needs {
             if !self.responses.get(&need).is_some_and(ResponseState::busy) {
-                self.send(ctx, need);
+                self.send_as(ctx, need, true);
             }
         }
         ctx.request_repaint();
@@ -1375,7 +1499,15 @@ impl App {
         if proceed && phase == Phase::Pre {
             let original = state.request();
             let request = match request {
-                Some(r) => Request {
+                // O script vê a mensagem como JSON, e ela volta para o lugar de onde saiu.
+                Some(mut r) => Request {
+                    proto: original.proto.clone(),
+                    body: if original.protocol == Protocol::Grpc || original.body.mode == BodyMode::Protobuf {
+                        let body = std::mem::take(&mut r.body);
+                        Body { mode: original.body.mode, text: body.text, ..original.body.clone() }
+                    } else {
+                        std::mem::take(&mut r.body)
+                    },
                     id,
                     name: original.name.clone(),
                     protocol: original.protocol,
@@ -1444,10 +1576,19 @@ fn as_sent(request: &Request, prepared: &Prepared) -> serde_json::Value {
     v["url"] = serde_json::json!({"raw": prepared.url.as_str()});
     v["method"] = prepared.method.clone().into();
     v["header"] = prepared.headers.iter().map(|(k, v)| serde_json::json!({"key": k, "value": v})).collect();
-    if let (Payload::Text(text), true) = (&prepared.payload, v["body"]["mode"] == "raw") {
+    let text = match &prepared.payload {
+        Payload::Text(text) | Payload::Protobuf { text, .. } => Some(text),
+        Payload::Grpc(g) => Some(&g.text),
+        _ => None,
+    };
+    if let (Some(text), true) = (text, v["body"]["mode"] == "raw") {
         v["body"]["raw"] = text.clone().into();
     }
     v
+}
+
+fn is_proto(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("proto"))
 }
 
 fn file_name(name: &str) -> String {

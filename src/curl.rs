@@ -1,6 +1,7 @@
 //! cURL → `Request` e o caminho inverso.
 
 use crate::model::*;
+use crate::proto::grpc::Grpc;
 use crate::prepare::{Payload, Prepared, has_header};
 use crate::urlparts;
 use percent_encoding::percent_decode_str;
@@ -446,7 +447,32 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// O equivalente do curl para gRPC.
+fn grpcurl(p: &Prepared, g: &Grpc) -> String {
+    let mut parts = vec![];
+    if p.url.scheme() == "http" {
+        parts.push("-plaintext".to_owned());
+    }
+    for (k, v) in &p.headers {
+        parts.push(format!("-H {}", quote(&format!("{k}: {v}"))));
+    }
+    if !g.text.trim().is_empty() {
+        // Várias mensagens vão uma depois da outra, sem a lista em volta.
+        let text = match serde_json::from_str(&g.text) {
+            Ok(serde_json::Value::Array(list)) => list.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+            _ => g.text.clone(),
+        };
+        parts.push(format!("-d {}", quote(&text)));
+    }
+    let port = p.url.port_or_known_default().unwrap_or(80);
+    parts.push(format!("{}:{port} {}", p.url.host_str().unwrap_or_default(), g.method));
+    format!("grpcurl {}", parts.join(" \\\n  "))
+}
+
 pub fn generate(p: &Prepared) -> String {
+    if let Payload::Grpc(g) = &p.payload {
+        return grpcurl(p, g);
+    }
     let mut parts = vec![];
     let has_body = p.payload != Payload::Empty;
     let implied = if has_body { "POST" } else { "GET" };
@@ -467,6 +493,8 @@ pub fn generate(p: &Prepared) -> String {
             }
             parts.push(format!("--data-raw {}", quote(t)));
         }
+        Payload::Protobuf { .. } => parts.push("--data-binary @-".into()),
+        Payload::Grpc(_) => {}
         Payload::File(f) => parts.push(format!("--data-binary {}", quote(&format!("@{f}")))),
         Payload::Multipart(list) => {
             for part in list {
@@ -481,7 +509,15 @@ pub fn generate(p: &Prepared) -> String {
             }
         }
     }
-    format!("curl {}", parts.join(" \\\n  "))
+    let command = format!("curl {}", parts.join(" \\\n  "));
+    match &p.payload {
+        // Bytes soltos não sobrevivem a um copiar e colar.
+        Payload::Protobuf { bytes, .. } => {
+            let text: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+            format!("printf '{text}' | {command}")
+        }
+        _ => command,
+    }
 }
 
 #[cfg(test)]

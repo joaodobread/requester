@@ -112,7 +112,7 @@ pub fn expand(ws: &Workspace, source: Uuid) -> Vec<Uuid> {
         node.request_ids(&mut out);
     }
     let mut seen = HashSet::new();
-    out.retain(|id| seen.insert(*id) && ws.current(*id).is_some_and(|r| r.protocol == Protocol::Http));
+    out.retain(|id| seen.insert(*id) && ws.current(*id).is_some_and(|r| r.protocol != Protocol::WebSocket));
     out
 }
 
@@ -132,7 +132,7 @@ impl App {
     pub(super) fn start_run_all(&mut self, env: Option<Uuid>) -> Result<(), String> {
         let mut ids = vec![];
         self.ws.items.iter().for_each(|n| n.request_ids(&mut ids));
-        ids.retain(|id| self.ws.request(*id).is_some_and(|r| r.protocol == Protocol::Http));
+        ids.retain(|id| self.ws.request(*id).is_some_and(|r| r.protocol != Protocol::WebSocket));
         let steps = self.steps(&ids);
         self.begin(Run { source: Uuid::nil(), title: "Requester".into(), steps, env, stop_on_failure: false, at: 0, sent: None, started: Instant::now(), elapsed: None })
     }
@@ -173,7 +173,7 @@ impl App {
                 // A pessoa, ou um `$response`, pode estar enviando esta mesma request.
                 None if busy => break,
                 None => {
-                    self.within(run.env, |app| app.send(ctx, id));
+                    self.within(run.env, |app| app.send_as(ctx, id, true));
                     run.sent = Some(Instant::now());
                     ctx.request_repaint();
                 }
@@ -191,9 +191,11 @@ impl App {
                         None => Done { error: Some(tr!("the request no longer exists", "a request não existe mais").into()), ..Default::default() },
                     };
                     if let (true, None, Some(status)) = (done.tests.is_empty(), &done.error, done.status) {
-                        let ok = status < 400;
+                        // No gRPC só o 0 é sucesso.
+                        let grpc = status < 100;
+                        let ok = if grpc { status == 0 } else { status < 400 };
                         done.tests.push(Test {
-                            name: tr!("No tests here, so the status must be below 400", "Sem testes aqui, então o status deve ser menor que 400").into(),
+                            name: if grpc { tr!("No tests here, so the status must be 0 (OK)", "Sem testes aqui, então o status deve ser 0 (OK)") } else { tr!("No tests here, so the status must be below 400", "Sem testes aqui, então o status deve ser menor que 400") }.into(),
                             status: if ok { Status::Passed } else { Status::Failed },
                             error: if ok { String::new() } else { trf!("got {status}", "veio {status}") },
                         });
@@ -342,7 +344,7 @@ fn steps(ui: &mut Ui, ws: &mut Workspace, index: usize, search: &mut String, hei
                     out.push(n);
                     all(&f.items, out);
                 }
-                Node::Request(r) if r.protocol == Protocol::Http => out.push(n),
+                Node::Request(r) if r.protocol != Protocol::WebSocket => out.push(n),
                 Node::Request(_) => {}
             }
         }

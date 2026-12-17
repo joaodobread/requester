@@ -2,11 +2,13 @@
 
 use crate::answers::{self, Answer, Answers};
 use crate::model::{KeyValue, Node, Workspace};
+use crate::proto::{ProtoSet, Servers};
 use chrono::{DateTime, Duration, Local, Months, SecondsFormat, Utc};
 use rand::Rng;
 use rand::seq::IndexedRandom;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -145,6 +147,8 @@ pub struct Scope {
     /// Requests que `$response` pode citar: id, caminho com as pastas e tamanho do nome no fim.
     pub requests: Vec<(Uuid, String, usize)>,
     pub answers: Answers,
+    pub protos: Vec<Arc<ProtoSet>>,
+    pub servers: Servers,
     pub environment: Option<Uuid>,
     pub request: Option<Uuid>,
     /// Início do envio: respostas velhas demais em relação a ele não servem.
@@ -200,6 +204,8 @@ impl Scope {
         }
         list(&ws.items, "", &mut scope.requests);
         scope.answers = ws.answers.clone();
+        scope.protos = ws.protos.clone();
+        scope.servers = ws.servers.clone();
         scope.request = id;
         scope
     }

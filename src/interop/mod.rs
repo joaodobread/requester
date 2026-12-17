@@ -5,9 +5,11 @@ pub mod openapi;
 pub mod postman;
 
 use crate::model::{Environment, KeyValue, Node, Workspace, Suite};
+use crate::proto::ProtoSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Formato próprio: preserva tudo que o app sabe representar.
@@ -23,13 +25,15 @@ pub struct Bundle {
     pub globals: Vec<KeyValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suites: Vec<Suite>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protos: Vec<Arc<ProtoSet>>,
 }
 
 const FORMAT: &str = "requester";
 
 impl Bundle {
     pub fn new(items: Vec<Node>, environments: Vec<Environment>, globals: Vec<KeyValue>) -> Self {
-        Self { format: FORMAT.into(), version: crate::model::WORKSPACE_VERSION, items, environments, globals, suites: vec![] }
+        Self { format: FORMAT.into(), version: crate::model::WORKSPACE_VERSION, items, environments, globals, suites: vec![], protos: vec![] }
     }
 }
 
@@ -39,6 +43,7 @@ pub struct Imported {
     pub environments: Vec<Environment>,
     pub globals: Vec<KeyValue>,
     pub suites: Vec<Suite>,
+    pub protos: Vec<Arc<ProtoSet>>,
     pub warnings: Vec<String>,
 }
 
@@ -54,6 +59,9 @@ impl Imported {
         if !self.suites.is_empty() {
             parts.push(plural(self.suites.len(), tr!("test suite", "suíte de testes"), tr!("test suites", "suítes de testes")));
         }
+        if !self.protos.is_empty() {
+            parts.push(plural(self.protos.len(), tr!("set of .proto files", "conjunto de arquivos .proto"), tr!("sets of .proto files", "conjuntos de arquivos .proto")));
+        }
         let mut out = trf!("Imported: {}", "Importado: {}", parts.join(tr!(" and ", " e ")));
         // Quem importa uma coleção de terceiros precisa saber que ela traz código.
         match self.items.iter().map(count_scripts).sum() {
@@ -67,7 +75,27 @@ impl Imported {
     /// Acrescenta ao workspace sem substituir nada que já exista.
     pub fn merge_into(mut self, ws: &mut Workspace, parent: Option<Uuid>) {
         let mut ids = HashMap::new();
+        let mut sets = HashMap::new();
+        for set in self.protos {
+            match ws.protos.iter().find(|p| p.id == set.id) {
+                Some(mine) if mine.files == set.files => {}
+                // Mesmo id e outro conteúdo: os dois ficam, cada request com o seu.
+                Some(_) => {
+                    let id = Uuid::new_v4();
+                    sets.insert(set.id, id);
+                    ws.protos.push(Arc::new(ProtoSet { id, ..(*set).clone() }));
+                }
+                None => ws.protos.push(set),
+            }
+        }
         for mut node in self.items {
+            node.each_request(&mut |r| {
+                if let Some(id) = r.proto.set.as_mut()
+                    && let Some(new) = sets.get(id)
+                {
+                    *id = *new;
+                }
+            });
             let (mut old, mut new) = (vec![], vec![]);
             node.ids(&mut old);
             node.refresh_ids();
@@ -149,6 +177,7 @@ pub fn import_from(text: &str, source: Option<&url::Url>) -> Result<Imported, St
             environments: bundle.environments,
             globals: bundle.globals,
             suites: bundle.suites,
+            protos: bundle.protos,
             warnings: vec![],
         });
     }

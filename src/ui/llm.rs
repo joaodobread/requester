@@ -73,12 +73,22 @@ pub fn tools() -> Value {
         "body": {
             "type": "object",
             "properties": {
-                "type": {"type": "string", "enum": ["none", "json", "xml", "text", "form", "multipart", "graphql"]},
-                "content": {"description": "json: an object or text with {{variables}}. xml, text: text"},
+                "type": {"type": "string", "enum": ["none", "json", "xml", "text", "form", "multipart", "graphql", "protobuf"]},
+                "content": {"description": "json: an object or text with {{variables}}. xml, text: text. gRPC and protobuf: the message as a JSON object"},
                 "fields": map("form, multipart: text fields"),
                 "query": {"type": "string", "description": "graphql"},
                 "variables": {"description": "graphql: an object or text"},
                 "operation": {"type": "string", "description": "graphql: which operation to run when the query has more than one"}
+            }
+        },
+        "proto": {
+            "type": "object",
+            "description": "gRPC and Protobuf types. For a gRPC request set method to gRPC, url to the server (localhost:50051, or https:// for TLS), proto.method, and body.content to the message",
+            "properties": {
+                "method": {"type": "string", "description": "gRPC: package.Service/Method. Use list_grpc_methods to see them"},
+                "files": {"type": "string", "description": "Name of an imported set of .proto files. Empty: gRPC asks the server (reflection)"},
+                "request": {"type": "string", "description": "protobuf body over HTTP: full name of the message sent"},
+                "response": {"type": "string", "description": "protobuf over HTTP: full name of the message in the response"}
             }
         },
         "checks": {
@@ -87,7 +97,7 @@ pub fn tools() -> Value {
             "items": {
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "description": "status, time (ms), body, header.Name or a JSON path such as $.user.id"},
+                    "target": {"type": "string", "description": "status (gRPC: 0 is OK), time (ms), body, header.Name or a JSON path such as $.user.id"},
                     "op": {"type": "string", "enum": ["equals", "not_equals", "contains", "not_contains", "exists", "missing", "less", "greater"]},
                     "value": {"description": "May have {{variables}}. status also takes 2xx"}
                 },
@@ -150,14 +160,18 @@ pub fn tools() -> Value {
             "name": {"type": "string", "description": "Suite, or folder path"},
             "timeout_seconds": {"type": "integer", "description": "Default 300, at most 3600"}
         }), &["name"], send),
+        tool("list_grpc_methods", "See what a gRPC server offers, through a saved gRPC request: its .proto files or, without them, what the server answers (reflection). With a method, also an example of the message it takes", json!({
+            "request": request,
+            "method": {"type": "string", "description": "package.Service/Method"}
+        }), &["request"], [true, false, true]),
         tool("list_variables", "List environments, globals and folder variables", json!({}), &[], read),
         tool("set_variables", "Set variables in an environment (created if missing), or in the globals when no environment is given", json!({
             "environment": {"type": "string"},
             "variables": map("Variables")
         }), &["variables"], write),
         tool("activate_environment", "Choose the environment used when sending. The user sees the change", json!({"environment": {"type": "string", "description": "Empty for none"}}), &["environment"], write),
-        tool("import_collection", "Import an OpenAPI/Swagger, Postman, Insomnia or Requester document", json!({
-            "file": {"type": "string", "description": "Path on this computer"},
+        tool("import_collection", "Import an OpenAPI/Swagger, Postman, Insomnia or Requester document, or .proto files", json!({
+            "file": {"type": "string", "description": "Path on this computer. For Protobuf, a .proto file or a folder of them"},
             "text": {"type": "string"},
             "folder": {"type": "string"}
         }), &[], write),
@@ -170,7 +184,13 @@ pub fn read_files(tool: &str, arguments: &Value) -> Result<Value, String> {
     if tool == "import_collection"
         && let Some(path) = arguments["file"].as_str()
     {
-        let size = std::fs::metadata(path).map_err(|e| format!("Could not read {path}: {e}"))?.len();
+        let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {path}: {e}"))?;
+        if meta.is_dir() || path.to_lowercase().ends_with(".proto") {
+            let (set, _) = crate::proto::files::read(&[path.into()])?;
+            let bundle = interop::Bundle { protos: vec![set.into()], ..interop::Bundle::new(vec![], vec![], vec![]) };
+            return Ok(json!({"text": serde_json::to_string(&bundle).map_err(|e| e.to_string())?}));
+        }
+        let size = meta.len();
         if size > 50_000_000 {
             return Err(format!("{path} is too large"));
         }
@@ -230,6 +250,7 @@ pub fn call(app: &Mutex<App>, ctx: &egui::Context, tool: &str, arguments: &Value
         }
         match tool {
             "send_request" => send(app, ctx, arguments),
+            "list_grpc_methods" => grpc_methods(app, ctx, arguments),
             "run_tests" => run_tests(app, ctx, arguments),
             _ => run(&mut lock(app), ctx, tool, arguments),
         }
@@ -257,7 +278,7 @@ fn run(app: &mut App, ctx: &egui::Context, tool: &str, a: &Value) -> Result<Valu
         }
         "create_request" => {
             let mut r = Request::default();
-            fill(&mut r, a)?;
+            fill(&mut r, a, &app.ws.protos)?;
             create(app, r, text("folder"))
         }
         "create_from_curl" => {
@@ -278,9 +299,10 @@ fn run(app: &mut App, ctx: &egui::Context, tool: &str, a: &Value) -> Result<Valu
         "update_request" => {
             let id = find(&app.ws, text("request").unwrap_or_default())?;
             let mut saved = app.ws.request(id).cloned().ok_or("This request was not saved by the user yet")?;
-            fill(&mut saved, a)?;
+            let protos = app.ws.protos.clone();
+            fill(&mut saved, a, &protos)?;
             // As edições que a pessoa ainda não salvou continuam lá, com as da LLM por cima.
-            let draft = app.ws.drafts.get(&id).cloned().map(|mut d| fill(&mut d, a).map(|()| d)).transpose()?;
+            let draft = app.ws.drafts.get(&id).cloned().map(|mut d| fill(&mut d, a, &protos).map(|()| d)).transpose()?;
             let name = saved.name.clone();
             if let Some(slot) = app.ws.request_mut(id) {
                 *slot = saved;
@@ -429,6 +451,18 @@ fn run(app: &mut App, ctx: &egui::Context, tool: &str, a: &Value) -> Result<Valu
                 warnings.push(format!("{removed} files to upload were left out: {FILES}"));
             }
             let parent = folder(&mut app.ws, text("folder").unwrap_or_default())?;
+            let mut sets = vec![];
+            for set in std::mem::take(&mut imported.protos) {
+                sets.push(set.name.clone());
+                if imported.items.is_empty() {
+                    app.add_protos(None, set.as_ref().clone(), None);
+                } else {
+                    imported.protos.push(set);
+                }
+            }
+            if imported.items.is_empty() && !sets.is_empty() {
+                return Ok(json!({"result": summary, "proto_files": sets}));
+            }
             let names: Vec<String> = imported.items.iter().map(|n| n.name().to_owned()).collect();
             imported.merge_into(&mut app.ws, parent);
             app.told(summary.clone());
@@ -455,7 +489,7 @@ fn send(app: &Mutex<App>, ctx: &egui::Context, a: &Value) -> Result<Value, Strin
         }
         let name = r.name.clone();
         app.toast(trf!("LLM: sending “{name}”", "LLM: enviando “{name}”"), false);
-        app.send(ctx, id);
+        app.send_as(ctx, id, true);
         id
     };
     ctx.request_repaint();
@@ -486,6 +520,48 @@ fn send(app: &Mutex<App>, ctx: &egui::Context, a: &Value) -> Result<Value, Strin
         }
         std::thread::sleep(Duration::from_millis(15));
     }
+}
+
+/// O que um servidor gRPC oferece. Sem arquivos, pergunta a ele, sem segurar o app.
+fn grpc_methods(app: &Mutex<App>, ctx: &egui::Context, a: &Value) -> Result<Value, String> {
+    use super::proto;
+    let read = |app: &App| -> Result<_, String> {
+        let r = app.ws.current(find(&app.ws, a["request"].as_str().unwrap_or_default())?).ok_or("Request not found")?;
+        if r.protocol != Protocol::Grpc {
+            return Err("This is not a gRPC request".to_owned());
+        }
+        let scope = crate::vars::Scope::for_node(&app.ws, Some(r.id));
+        let address = proto::address(r, &scope)?;
+        Ok((r.id, proto::schema(&r.proto, Some(&address), &scope)?, address))
+    };
+    let (id, found, address) = read(&lock(app))?;
+    if found.is_none() {
+        lock(app).load_methods(ctx, id);
+    }
+    let start = Instant::now();
+    let schema = loop {
+        {
+            let mut app = lock(app);
+            app.poll(ctx);
+            if let (_, Some(schema), _) = read(&app)? {
+                break schema;
+            }
+            if !app.proto.busy(&address) {
+                return Err(app.proto.error(&address).unwrap_or("The server did not answer").to_owned());
+            }
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err("The server did not answer in 60 s".into());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    if let Some(path) = a["method"].as_str() {
+        let m = schema.method(path).ok_or_else(|| format!("There is no method {path}"))?;
+        let example = |ty: &str| schema.example(ty).and_then(|e| serde_json::from_str::<Value>(&e).ok());
+        return Ok(json!({"method": m.path, "kind": m.kind(), "description": m.description, "takes": m.input, "example": example(&m.input), "returns": m.output, "returns_example": example(&m.output)}));
+    }
+    let lines: Vec<String> = schema.services.iter().flat_map(|s| &s.methods).map(|m| format!("{} ({}) -> {} [{}]", m.path, m.input, m.output, m.kind())).collect();
+    Ok(format!("{} methods\n{}", lines.len(), lines.join("\n")).into())
 }
 
 /// Sem `name`, roda todas as requests.
@@ -644,7 +720,11 @@ fn list(ws: &Workspace, a: &Value) -> Result<Value, String> {
                 Node::Request(r) => {
                     let mut shown = (**r).clone();
                     sync::redact(&mut shown, HIDDEN);
-                    let method = if r.protocol == Protocol::WebSocket { "WS" } else { &r.method };
+                    let method = match r.protocol {
+                        Protocol::WebSocket => "WS",
+                        Protocol::Grpc => "gRPC",
+                        Protocol::Http => &r.method,
+                    };
                     out.push(format!("{method} {at}{}  →  {}", r.name, shown.url));
                 }
             }
@@ -710,6 +790,7 @@ fn describe(ws: &Workspace, id: Uuid) -> Value {
         }
         BodyMode::GraphQl if b.graphql_operation.is_empty() => json!({"type": "graphql", "query": b.graphql_query, "variables": b.graphql_variables}),
         BodyMode::GraphQl => json!({"type": "graphql", "query": b.graphql_query, "variables": b.graphql_variables, "operation": b.graphql_operation}),
+        BodyMode::Protobuf => json!({"type": "protobuf", "content": b.text}),
         BodyMode::Binary => json!({"type": "binary", "file": b.file}),
     };
     let mut out = json!({
@@ -723,6 +804,19 @@ fn describe(ws: &Workspace, id: Uuid) -> Value {
     }
     if r.protocol == Protocol::WebSocket {
         out["method"] = "WebSocket".into();
+    }
+    if r.protocol == Protocol::Grpc {
+        out["method"] = "gRPC".into();
+        out["body"] = json!({"type": "json", "content": b.text});
+    }
+    if !r.proto.is_default() {
+        out["proto"] = json!({"method": r.proto.method, "request": r.proto.request, "response": r.proto.response});
+        if let Some(set) = r.proto.set.and_then(|id| ws.protos.iter().find(|p| p.id == id)) {
+            out["proto"]["files"] = set.name.clone().into();
+        }
+        if let Some(o) = out["proto"].as_object_mut() {
+            o.retain(|_, v| *v != "");
+        }
     }
     if ws.unsaved(id) {
         out["note"] = "the user has unsaved changes in this request; they are shown here".into();
@@ -867,7 +961,20 @@ fn authentication(to: &mut Auth, a: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn fill(r: &mut Request, a: &Value) -> Result<(), String> {
+fn fill(r: &mut Request, a: &Value, sets: &[std::sync::Arc<crate::proto::ProtoSet>]) -> Result<(), String> {
+    let p = &a["proto"];
+    for (slot, k) in [(&mut r.proto.method, "method"), (&mut r.proto.request, "request"), (&mut r.proto.response, "response")] {
+        if let Some(t) = p[k].as_str() {
+            *slot = t.trim().trim_start_matches('/').to_owned();
+        }
+    }
+    if let Some(name) = p["files"].as_str() {
+        let set = || {
+            let names: Vec<_> = sets.iter().map(|s| s.name.as_str()).collect();
+            sets.iter().find(|s| s.name == name).map(|s| s.id).ok_or_else(|| format!("There are no .proto files named “{name}”. Imported: {}. Use import_collection to add some", if names.is_empty() { "none".into() } else { names.join(", ") }))
+        };
+        r.proto.set = if name.is_empty() { None } else { Some(set()?) };
+    }
     for (slot, k) in [(&mut r.name, "name"), (&mut r.description, "description")] {
         if let Some(t) = a[k].as_str() {
             *slot = t.to_owned();
@@ -879,6 +986,7 @@ fn fill(r: &mut Request, a: &Value) -> Result<(), String> {
     if let Some(m) = a["method"].as_str() {
         r.method = m.trim().to_uppercase();
     }
+    let grpc = r.method == "GRPC" || (a.get("method").is_none() && r.protocol == Protocol::Grpc);
     if let Some(url) = a["url"].as_str() {
         let old = std::mem::take(&mut r.params);
         r.params = old.iter().filter(|p| !p.enabled).cloned().collect();
@@ -894,9 +1002,14 @@ fn fill(r: &mut Request, a: &Value) -> Result<(), String> {
         }
         if url.starts_with("ws://") || url.starts_with("wss://") {
             r.protocol = Protocol::WebSocket;
-        } else if url.starts_with("http") {
+        } else if url.starts_with("http") && !grpc {
             r.protocol = Protocol::Http;
         }
+    }
+    if grpc || r.url.starts_with("grpc") {
+        (r.protocol, r.method) = (Protocol::Grpc, "POST".into());
+    } else if r.protocol == Protocol::Grpc {
+        r.protocol = Protocol::Http;
     }
     if a["params"].is_object() {
         merge(&mut r.params, &a["params"], true)?;
@@ -917,8 +1030,8 @@ fn fill(r: &mut Request, a: &Value) -> Result<(), String> {
         }
         let mode = r.body.mode;
         if b.get("content").is_some() {
-            if !matches!(mode, BodyMode::Json | BodyMode::Xml | BodyMode::Text) {
-                return Err("body.content needs body.type json, xml or text".into());
+            if !matches!(mode, BodyMode::Json | BodyMode::Xml | BodyMode::Text | BodyMode::Protobuf) && r.protocol != Protocol::Grpc {
+                return Err("body.content needs body.type json, xml, text or protobuf".into());
             }
             r.body.text = content(&b["content"]);
         }
