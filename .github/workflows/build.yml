@@ -178,7 +178,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, deb, arch, macos, windows]
+    needs: [test, deb, arch, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -195,6 +195,23 @@ jobs:
           merge-multiple: true
       - run: gh release view "$TAG" || gh release create "$TAG" --verify-tag --generate-notes
       - run: gh release upload "$TAG" dist/* --clobber
+
+  # Apart from the others, so that the queue for a Mac doesn't hold the release.
+  release-macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos
+          path: dist
+      - run: gh release upload "$GITHUB_REF_NAME" dist/*.dmg --clobber
 
   # Signed apt repository on GitHub Pages, with every released version.
   # Needs packaging/setup-apt.sh to have been run once.
