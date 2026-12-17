@@ -1,6 +1,7 @@
 use super::Action;
 use super::call::Call;
 use super::highlight::{self, Syntax, format_json};
+use super::select::{self, Line, Selection};
 use super::theme::{mono, palette};
 use super::widgets::{VarEdit, hint, named, icon_button, pal, primary_button};
 use crate::answers::Answer;
@@ -103,6 +104,7 @@ pub struct ResponseState {
     raw: bool,
     tab: Tab,
     search: Search,
+    selected: Option<Selection>,
 }
 
 pub fn idle(ui: &mut Ui, protocol: Protocol) {
@@ -143,6 +145,7 @@ impl ResponseState {
             raw: false,
             tab: Tab::Body,
             search: Search::default(),
+            selected: None,
         }
     }
 
@@ -459,6 +462,7 @@ impl ResponseState {
                     if let Some(call) = &self.call {
                         call.show(ui);
                     }
+                    select::follow(ui);
                 });
             }
             Tab::Tests => self.show_tests(ui),
@@ -509,6 +513,7 @@ impl ResponseState {
                     ui.add(egui::Label::new(RichText::new(&log.text).monospace().color(color)).wrap());
                 });
             }
+            select::follow(ui);
         });
     }
 
@@ -590,6 +595,7 @@ impl ResponseState {
                     }
                     if v.can_format && ui.selectable_label(self.raw, tr!("Raw", "Bruto")).clicked() {
                         self.raw = !self.raw;
+                        self.selected = None;
                         self.view = None;
                     }
                 }
@@ -674,7 +680,9 @@ impl ResponseState {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.spacing_mut().interact_size.y = 0.0;
         let current = self.search.hits.get(self.search.current);
+        let mut selected = self.selected;
         area.show_rows(ui, height, view.rows.len(), |ui, range| {
+            let mut lines = vec![];
             for row in &view.rows[range] {
                 ui.horizontal(|ui| {
                     let number = row.number.map(|n| n.to_string()).unwrap_or_default();
@@ -690,14 +698,23 @@ impl ResponseState {
                         .collect();
                     let line = &view.text[row.range.clone()];
                     let job = highlight::line(line, view.syntax, &marks, font.clone(), palette(ui.visuals().dark_mode));
-                    let r = ui.add(egui::Label::new(job).extend());
+                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    let behind = ui.painter().add(egui::Shape::Noop);
+                    let r = ui.add(egui::Label::new(galley.clone()).selectable(false).extend());
+                    let line = Line { range: row.range.clone(), pos: r.rect.min, galley };
+                    if let Some(rect) = selected.and_then(|s| line.highlight(&view.text, s, height)) {
+                        ui.painter().set(behind, egui::Shape::rect_filled(rect, 0.0, select::color(ui)));
+                    }
+                    lines.push(line);
                     if current.is_some_and(|h| row.range.contains(&h.start)) {
                         let y = r.rect.bottom();
                         ui.painter().hline(r.rect.x_range(), y, egui::Stroke::new(1.0_f32, p.accent));
                     }
                 });
             }
+            select::interact(ui, Id::new(("selecao", self.request.id)), &view.text, &lines, height, &mut selected);
         });
+        self.selected = selected;
     }
 
     fn find(&mut self) {
@@ -777,6 +794,7 @@ impl ResponseState {
                     ui.add(egui::Label::new(RichText::new(&m.text).monospace()).wrap());
                 });
             }
+            select::follow(ui);
         });
         changed
     }

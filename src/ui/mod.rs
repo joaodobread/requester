@@ -8,6 +8,7 @@ mod highlight;
 pub mod llm;
 mod request;
 mod response;
+mod select;
 mod sidebar;
 mod suites;
 mod sync;

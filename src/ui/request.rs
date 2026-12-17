@@ -171,6 +171,7 @@ pub fn show(
                 if let Ok(call) = call {
                     call.show(ui);
                 }
+                super::select::follow(ui);
             }
         }
         Tab::Docs => {

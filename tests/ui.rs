@@ -1159,3 +1159,68 @@ fn response_beside_or_below() {
     click(&mut h, "Response below the request");
     assert!(!h.state().ws.settings.side_by_side);
 }
+
+/// Segura o botão em `from`, arrasta até `to`, espera e solta.
+fn drag(h: &mut Harness<App>, from: egui::Pos2, to: egui::Pos2, frames: usize) {
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(from));
+    h.run_steps(2);
+    h.event(button(from, true));
+    h.run_steps(2);
+    h.event(Event::PointerMoved(from + (to - from) * 0.5));
+    h.run_steps(2);
+    h.event(Event::PointerMoved(to));
+    h.run_steps(frames);
+    h.event(button(to, false));
+    h.run_steps(2);
+}
+
+fn copied(h: &mut Harness<App>) -> String {
+    h.event(Event::Copy);
+    h.step();
+    let found = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(t) => Some(t.clone()),
+        _ => None,
+    });
+    found.unwrap_or_default()
+}
+
+#[test]
+fn selecting_past_the_visible_part_scrolls() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let body: String = (1..=400).map(|i| format!("linha {i} {}fim{i}\n", "x".repeat(300))).collect();
+    let reply = body.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+        }
+    });
+    let (mut h, _dir) = start(Some(sample(port)));
+    click(&mut h, "Send");
+    wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
+    h.run_steps(3);
+    let first = h.get_by_label_contains("linha 1 x").rect();
+
+    // Para baixo e para a direita: a seleção começa em uma linha que sai da tela.
+    let from = first.left_top() + egui::vec2(1.0, 5.0);
+    drag(&mut h, from, egui::pos2(1236.0, 798.0), 90);
+    assert!(h.query_by_label_contains("linha 1 x").is_none(), "rolou");
+    let text = copied(&mut h);
+    assert!(text.len() > 10_000 && body.starts_with(&text), "{}", text.len());
+    shot(&mut h, "selecao");
+
+    // De volta para cima e para a esquerda, até o começo.
+    drag(&mut h, egui::pos2(800.0, 700.0), egui::pos2(272.0, 300.0), 200);
+    let text = copied(&mut h);
+    assert!(h.query_by_label_contains("linha 1 x").is_some() && body.starts_with(&text) && text.len() > 1000, "{}", text.len());
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    assert_eq!(copied(&mut h), body);
+    // Um clique desfaz a seleção.
+    drag(&mut h, from, from, 2);
+    assert_eq!(copied(&mut h), "");
+}
