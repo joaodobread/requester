@@ -1487,7 +1487,7 @@ fn a_new_version_is_announced_until_skipped() {
     shot(&mut h, "versao-config");
 }
 
-/// Responde conforme o caminho: HTML, um CSV, um Markdown ou uma imagem.
+/// Responde conforme o caminho: uma página, um CSV, um Markdown ou uma imagem.
 fn pages_server() -> u16 {
     use base64::Engine;
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1496,13 +1496,13 @@ fn pages_server() -> u16 {
     image::RgbImage::from_fn(240, 90, |x, y| image::Rgb([x as u8, (y * 2) as u8, 160])).write_to(&mut png, image::ImageFormat::Png).unwrap();
     let png = png.into_inner();
     let inside = base64::engine::general_purpose::STANDARD.encode(&png);
-    let html = "<!doctype html><html><body><h1>Pedido confirmado</h1></body></html>";
-    let md = format!(
-        "# Pedido *1042* confirmado\n\nOlá, **Ana**! Seu pedido saiu às `14:30`. Acompanhe em [esta página](/pedidos/1042) ou fale com a [central de ajuda](https://ajuda.exemplo.com).\n\n\
-        ## Itens\n\n| Produto | Quantidade | Preço |\n|---|---|---|\n| Café em grãos, torra média | 2 | R$ 59,80 |\n| Filtro de papel | 1 | R$ 7,90 |\n\n\
-        ### Próximos passos\n\n- Separação\n- Envio\n    1. Coleta\n    2. Entrega\n\n> Guarde este e-mail: ele é o seu comprovante.\n\n\
-        ![](data:image/png;base64,{inside})\n\n![Logo da loja](/logo.png)\n\n```\nGET /pedidos/1042\nAccept: text/html\n```\n\n<script>document.write('não aparece')</script>\n\n{}",
-        "Uma linha de rodapé.\n\n".repeat(400)
+    let html = format!(
+        "<!doctype html><html><head><title>Loja do Bread</title><style>h1{{color:red}}</style></head><body><h1>Pedido <em>1042</em> confirmado</h1>\
+        <p>Olá, <b>Ana</b>! Seu pedido saiu às <code>14:30</code>. Acompanhe em <a href='/pedidos/1042'>esta página</a> ou fale com a <a href='https://ajuda.exemplo.com'>central de ajuda</a>.</p>\
+        <h2>Itens</h2><table><tr><th>Produto<th>Quantidade<th>Preço<tr><td>Café em grãos, torra média<td>2<td>R$ 59,80<tr><td>Filtro de papel<td>1<td>R$ 7,90</table>\
+        <h3>Próximos passos</h3><ul><li>Separação<li>Envio<ol><li>Coleta<li>Entrega</ol></ul><blockquote>Guarde este e-mail: ele é o seu comprovante.</blockquote>\
+        <img src='data:image/png;base64,{inside}'><img src='/logo.png' alt='Logo da loja'><pre>GET /pedidos/1042\nAccept: text/html</pre><script>document.write('não aparece')</script>{}</body></html>",
+        "<p>Uma linha de rodapé.</p>".repeat(400)
     );
     std::thread::spawn(move || {
         for s in l.incoming() {
@@ -1511,10 +1511,11 @@ fn pages_server() -> u16 {
             let n = s.read(&mut buf).unwrap_or(0);
             let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or_default().to_owned();
             let (kind, body) = match path.as_str() {
-                "/html" => ("text/html; charset=utf-8", html.as_bytes().to_vec()),
+                "/html" => ("text/html; charset=utf-8", html.clone().into_bytes()),
                 "/csv" => ("text/csv", "nome;cidade;total\nAna;São Paulo;12,50\nBia;\"Rio; centro\";8,00\n".as_bytes().to_vec()),
-                "/md" => ("text/markdown", md.clone().into_bytes()),
+                "/md" => ("text/markdown", b"# Requester\n\nUm cliente **nativo** de APIs.\n\n1. Baixe\n2. Instale\n\n```\nrequester test\n```\n".to_vec()),
                 "/png" => ("image/png", png.clone()),
+                "/spa" => ("text/html", b"<div id=root></div><script src=/app.js></script>".to_vec()),
                 _ => ("text/plain", "uma linha bem comprida ".repeat(40).into_bytes()),
             };
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -1554,19 +1555,10 @@ fn responses_as_pages() {
         h.get_all_by_label("Preview").max_by(|a, b| a.rect().left().total_cmp(&b.rect().left())).unwrap().click();
         h.run_steps(5);
     };
-    // HTML fica só no original, com o atalho para o navegador.
     go(&mut h, "html");
-    shot(&mut h, "pagina-html");
-    assert!(h.query_by_label("Find in response").is_some() && h.query_all_by_label("Preview").count() == 1);
-    h.get_by_label("Open in the browser").click();
-    h.step();
-    let url = opened(&mut h).or_else(|| { h.step(); opened(&mut h) }).expect("endereço");
-    assert!(url.starts_with("http://127.0.0.1:") && !url.contains(&port.to_string()), "{url}");
-
-    go(&mut h, "md");
     assert!(h.query_by_label("Find in response").is_some(), "começa no texto original");
     toggle(&mut h);
-    shot(&mut h, "pagina-md");
+    shot(&mut h, "pagina-html");
     assert!(h.query_by_label("Pedido 1042 confirmado").is_some() && h.query_by_label("Café em grãos, torra média").is_some());
     assert!(h.query_by_label_contains("não aparece").is_none());
     // O link do meio do texto, com o endereço completo.
@@ -1596,10 +1588,17 @@ fn responses_as_pages() {
     shot(&mut h, "pagina-fim");
     assert!(h.query_by_label("Pedido 1042 confirmado").is_none() && h.query_all_by_label("Uma linha de rodapé.").count() > 5);
 
+    h.get_by_label("Open in the browser").click();
+    h.step();
+    let url = opened(&mut h).or_else(|| { h.step(); opened(&mut h) }).expect("endereço");
+    assert!(url.starts_with("http://127.0.0.1:") && !url.contains(&port.to_string()), "{url}");
+
     // Continua como página ao enviar de novo.
-    go(&mut h, "csv");
-    shot(&mut h, "pagina-csv");
-    assert!(h.query_by_label("Rio; centro").is_some());
+    for (path, shown) in [("csv", "Rio; centro"), ("md", "requester test"), ("spa", "This page has no text")] {
+        go(&mut h, path);
+        shot(&mut h, &format!("pagina-{path}"));
+        assert!(h.query_all_by_label(shown).count() > 0, "{path}");
+    }
     go(&mut h, "txt");
     assert!(h.get_by_label_contains("uma linha bem comprida").rect().height() > 40.0, "quebra as linhas");
     go(&mut h, "png");

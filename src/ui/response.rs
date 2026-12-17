@@ -7,6 +7,7 @@ use super::theme::{mono, palette};
 use super::widgets::{VarEdit, pal};
 use crate::answers::Answer;
 use crate::browser;
+use crate::page::Format;
 use crate::engine::{Direction, Event, Head, Job, WsCommand, decode};
 use crate::model::{HistoryEntry, Protocol, Request};
 use crate::script::{Level, Log, Outcome, Phase, ResponseData, ScriptJob, Session, Status, Test};
@@ -421,7 +422,7 @@ impl ResponseState {
     pub fn for_browser(&self) -> Option<(String, &[u8], &str)> {
         let head = self.head.as_ref()?;
         let mut ct = self.content_type();
-        if ct.is_empty() && crate::page::looks_html(&self.body) {
+        if ct.is_empty() && self.view.as_ref().is_some_and(|v| v.page.as_ref().is_some_and(|p| p.format == Format::Html)) {
             ct = "text/html".into();
         }
         (self.job.is_none() && !self.body.is_empty() && browser::shows(&ct)).then_some((ct, &self.body, &head.url))
@@ -441,7 +442,7 @@ impl ResponseState {
         };
         let text = if is_json && !self.raw { format_json(&text) } else { text };
         let from = self.head.as_ref().map(|h| h.url.as_str()).unwrap_or_default();
-        let format = if binary || is_json || self.job.is_some() { None } else { crate::page::format(&ct) };
+        let format = if binary || is_json || self.job.is_some() { None } else { crate::page::format(&ct, &text) };
         let page = format.map(|f| page::View::new(f, &text, from));
         let picture = if binary { page::texture(ctx, &self.body) } else { None };
         View { rows: split_rows(&text), text, syntax, binary, can_format: is_json, page, picture }

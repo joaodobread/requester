@@ -1,5 +1,5 @@
-//! Lê uma resposta como página: Markdown, CSV ou texto viram blocos simples.
-//! O Markdown passa por HTML, que ele também pode conter. Nada é executado nem baixado.
+//! Lê uma resposta como página: HTML, Markdown, CSV ou texto viram blocos simples.
+//! Nada é executado nem baixado; o visual do CSS fica para o navegador.
 
 use html5gum::emitters::default::DefaultEmitter;
 use html5gum::{StartTag, Token, Tokenizer};
@@ -11,27 +11,26 @@ const MAX_COLUMNS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Format {
+    Html,
     Markdown,
     Csv,
     Text,
 }
 
 /// `None` se não há nada a ganhar mostrando como página.
-pub fn format(content_type: &str) -> Option<Format> {
+pub fn format(content_type: &str, body: &str) -> Option<Format> {
     let kind = content_type.split(';').next().unwrap_or_default().trim().to_lowercase();
     match kind.as_str() {
+        "text/html" | "application/xhtml+xml" => Some(Format::Html),
         "text/markdown" | "text/x-markdown" => Some(Format::Markdown),
         "text/csv" => Some(Format::Csv),
         "text/plain" => Some(Format::Text),
+        "" => {
+            let start: String = body.trim_start().chars().take(14).collect::<String>().to_lowercase();
+            (start.starts_with("<!doctype html") || start.starts_with("<html")).then_some(Format::Html)
+        }
         _ => None,
     }
-}
-
-/// Para respostas sem `Content-Type`.
-pub fn looks_html(body: &[u8]) -> bool {
-    let start = body.trim_ascii_start();
-    let start = start[..start.len().min(14)].to_ascii_lowercase();
-    start.starts_with(b"<!doctype html") || start.starts_with(b"<html")
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -71,6 +70,7 @@ pub enum Node {
 
 #[derive(Debug, Default)]
 pub struct Page {
+    pub title: String,
     pub nodes: Vec<Node>,
     pub links: Vec<String>,
     /// Letras na maior célula de cada coluna.
@@ -85,6 +85,7 @@ pub fn read(format: Format, text: &str) -> Page {
     }
     let (text, cut) = (&text[..end], end < text.len());
     let mut page = match format {
+        Format::Html => html(text),
         Format::Markdown => {
             use pulldown_cmark::{Options, Parser, html::push_html};
             let mut out = String::new();
@@ -130,6 +131,7 @@ struct Reader {
     row: Option<(Vec<Vec<Span>>, bool)>,
     /// Elemento escondido e quantos iguais estão abertos dentro dele.
     skip: Option<(String, u32)>,
+    title: bool,
     noscript: bool,
 }
 
@@ -186,11 +188,12 @@ impl Reader {
             return;
         }
         let style = attribute(t, "style").unwrap_or_default().replace(' ', "").to_lowercase();
-        if !void && (t.attributes.contains_key(&b"hidden"[..]) || style.contains("display:none") || matches!(name, "title" | "script" | "style" | "template" | "svg" | "iframe" | "object" | "canvas" | "video" | "audio" | "math")) {
+        if !void && (t.attributes.contains_key(&b"hidden"[..]) || style.contains("display:none") || matches!(name, "script" | "style" | "template" | "svg" | "iframe" | "object" | "canvas" | "video" | "audio" | "math")) {
             self.skip = Some((name.to_owned(), 1));
             return;
         }
         match name {
+            "title" => self.title = true,
             "noscript" => self.noscript = true,
             "b" | "strong" => self.bold += 1,
             "i" | "em" | "cite" | "var" => self.italic += 1,
@@ -288,6 +291,7 @@ impl Reader {
         }
         let less = |n: &mut u32| *n = n.saturating_sub(1);
         match name {
+            "title" => self.title = false,
             "noscript" => self.noscript = false,
             "b" | "strong" => less(&mut self.bold),
             "i" | "em" | "cite" | "var" => less(&mut self.italic),
@@ -338,6 +342,8 @@ impl Reader {
 
     fn text(&mut self, text: &str) {
         if self.skip.is_some() {
+        } else if self.title {
+            self.page.title.push_str(text.trim());
         } else if self.pre > 0 {
             let text = text.replace('\r', "");
             // A quebra logo depois de <pre> não conta.
@@ -592,9 +598,14 @@ mod tests {
             })
             .collect()
     }
+    fn html(t: &str) -> Page {
+        read(Format::Html, t)
+    }
+
     #[test]
     fn text_lists_and_quotes() {
         let p = html("<!doctype html><html><head><title> Olá </title><style>p{}</style></head><body><h1>T&iacute;tulo</h1>\n <p>Um   <b>dois</b>\n três<br>quatro<p>Outro</p><ol start=3><li>a<li>b<ul><li><p>c</p></ul></ol><blockquote>q</blockquote><hr><pre>\n  x\n y\n</pre></body>");
+        assert_eq!(p.title, "Olá");
         assert_eq!(outline(&p), ["h1 Título", "p Um dois três\nquatro", "p Outro", "p-3. a", "p-4. b", "p--• c", "p> q", "hr", "pre   x\n y"]);
         let Node::Text { spans, .. } = &p.nodes[1] else { panic!() };
         assert_eq!(spans.iter().filter(|s| s.style.bold).map(|s| s.text.as_str()).collect::<Vec<_>>(), ["dois"]);
@@ -639,9 +650,9 @@ mod tests {
 
     #[test]
     fn formats_and_base() {
-        assert_eq!(format("text/markdown; charset=utf-8"), Some(Format::Markdown));
-        assert_eq!((format("text/html"), format("application/json"), format("")), (None, None, None));
-        assert!(looks_html(b"\n<!DOCTYPE html><p>") && !looks_html(b"oi") && !looks_html(b""));
+        assert_eq!(format("text/html; charset=utf-8", ""), Some(Format::Html));
+        assert_eq!(format("", "\n<!DOCTYPE html><p>"), Some(Format::Html));
+        assert_eq!((format("application/json", "{}"), format("", "oi")), (None, None));
         let based = |t: &str| String::from_utf8(with_base(t.as_bytes(), "https://h/?a=1&b=\"")).unwrap();
         assert_eq!(based("<!DOCTYPE html><html><HEAD lang=x><p>"), "<!DOCTYPE html><html><HEAD lang=x><base href=\"https://h/?a=1&amp;b=&quot;\"><p>");
         assert!(based("<html><header>x").starts_with("<html><base "));
@@ -654,7 +665,7 @@ mod tests {
         for i in (0..=t.len()).filter(|i| t.is_char_boundary(*i)) {
             html(&t[..i]);
         }
-        let p = read(Format::Markdown, &"<p>é</p>\n\n".repeat(700_000));
+        let p = html(&"<p>é</p>".repeat(700_000));
         assert!(p.cut && p.nodes.len() <= MAX_NODES);
     }
 }
