@@ -1,0 +1,652 @@
+//! Dirige a interface de verdade, sem janela. Com REQUESTER_SHOTS=dir, grava imagens.
+
+use egui::accesskit::Role;
+use egui::{Event, Key, Modifiers};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use requester::model::*;
+use requester::ui::App;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn server() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            let (mut all, mut buf) = (vec![], [0; 4096]);
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                all.extend(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&all).into_owned();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let mut lines = head.lines();
+            let first = lines.next().unwrap_or_default();
+            let headers: serde_json::Map<_, _> =
+                lines.filter_map(|l| l.split_once(": ")).map(|(k, v)| (k.to_owned(), v.into())).collect();
+            let reply = serde_json::json!({"linha": first, "cabecalhos": headers, "corpo": body, "ok": true, "itens": [1, 2.5, null]}).to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    port
+}
+
+struct Dir(PathBuf);
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn start(ws: Option<Workspace>) -> (Harness<'static, App>, Dir) {
+    let dir = Dir(std::env::temp_dir().join(format!("requester-ui-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    if let Some(ws) = ws {
+        std::fs::write(dir.0.join("workspace.json"), serde_json::to_vec(&ws).unwrap()).unwrap();
+    }
+    let app = App::new(&dir.0).unwrap();
+    let mut h = Harness::builder().with_size([1240.0, 800.0]).with_step_dt(1.0 / 60.0).build_state(|ctx, app: &mut App| app.ui(ctx), app);
+    h.run_steps(4);
+    (h, dir)
+}
+
+fn shot(h: &mut Harness<App>, name: &str) {
+    if let Ok(dir) = std::env::var("REQUESTER_SHOTS") {
+        h.run_steps(3);
+        h.render().unwrap().save(format!("{dir}/{name}.png")).unwrap();
+    }
+}
+
+fn wait(h: &mut Harness<App>, what: &str, ok: impl Fn(&Harness<App>) -> bool) {
+    for _ in 0..200 {
+        h.step();
+        if ok(h) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("não aconteceu: {what}");
+}
+
+fn click(h: &mut Harness<App>, label: &str) {
+    // Botões e abas primeiro: o mesmo texto pode existir como rótulo.
+    let button = h.get_all_by_label(label).find(|n| n.accesskit_node().role() == Role::Button);
+    match button {
+        Some(b) => b.click(),
+        None => h.get_by_label(label).click(),
+    }
+    h.run_steps(4);
+}
+
+fn active(h: &Harness<App>) -> Request {
+    h.state().ws.current(h.state().ws.active_tab.unwrap()).unwrap().clone()
+}
+
+fn sample(port: u16) -> Workspace {
+    let get = Request {
+        name: "Buscar usuário".into(),
+        url: "{{baseUrl}}/users/:id?expandir=perfil&desde=$pastDate(30d)".into(),
+        path_params: vec![KeyValue::new("id", "{{userId}}")],
+        params: vec![
+            KeyValue::new("expandir", "perfil"),
+            KeyValue::new("desde", "$pastDate(30d)"),
+            KeyValue { enabled: false, ..KeyValue::new("debug", "true") },
+        ],
+        headers: vec![KeyValue::new("X-Request-Id", "{{$uuid}}")],
+        ..Default::default()
+    };
+    let id = get.id;
+    let post = Request {
+        name: "Criar pedido".into(),
+        method: "POST".into(),
+        url: "{{baseUrl}}/pedidos".into(),
+        body: Body {
+            mode: BodyMode::Json,
+            text: "{\n  \"id\": \"{{$uuid}}\",\n  \"cliente\": {{userId}},\n  \"entrega\": \"$futureDate(7d)\",\n  \"cpf\": \"{{$randomCPF}}\",\n  \"cupom\": \"{{cupom}}\",\n  \"ativo\": true\n}".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let wsr = Request { name: "Eventos".into(), protocol: Protocol::WebSocket, url: "wss://h/ws".into(), ..Default::default() };
+    let gql = Request {
+        name: "Catálogo".into(),
+        method: "POST".into(),
+        body: Body {
+            mode: BodyMode::GraphQl,
+            graphql_query: "query Lista($n: Int!) {\n  produtos(primeiros: $n) { id nome }\n}".into(),
+            graphql_variables: "{\"n\": 10}".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let del = Request { name: "Remover usuário".into(), method: "DELETE".into(), ..Default::default() };
+    let node = |r: &Request| Node::Request(Box::new(r.clone()));
+    let users = Folder { name: "Usuários".into(), items: vec![node(&get), node(&del)], ..Default::default() };
+    let orders = Folder { name: "Pedidos".into(), items: vec![node(&post), node(&gql)], ..Default::default() };
+    let api = Folder {
+        name: "API Loja".into(),
+        auth: Auth { kind: AuthKind::Bearer, token: "{{token}}".into(), ..Default::default() },
+        items: vec![Node::Folder(users), Node::Folder(orders), node(&wsr)],
+        ..Default::default()
+    };
+    let env = Environment {
+        name: "Local".into(),
+        variables: vec![
+            KeyValue::new("baseUrl", format!("http://127.0.0.1:{port}")),
+            KeyValue::new("userId", "42"),
+            KeyValue::new("token", "abc123"),
+        ],
+        ..Default::default()
+    };
+    Workspace {
+        items: vec![Node::Folder(api)],
+        active_env: Some(env.id),
+        environments: vec![env],
+        open_tabs: vec![id, post.id, gql.id],
+        active_tab: Some(id),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn sends_with_variables_and_shows_the_response() {
+    let (mut h, dir) = start(Some(sample(server())));
+    click(&mut h, "Send");
+    wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
+    h.run_steps(3);
+    let date = (chrono::Local::now() - chrono::Duration::days(30)).format("%Y-%m-%d");
+    assert!(h.query_by_label_contains(&format!("GET /users/42?expandir=perfil&desde={date} HTTP/1.1")).is_some());
+    assert!(h.query_by_label_contains("Bearer abc123").is_some(), "autenticação herdada");
+    shot(&mut h, "resposta");
+
+    h.get_by_label("Find in response").focus();
+    h.event(Event::Text("bearer".into()));
+    h.run_steps(4);
+    assert!(h.query_by_label("1 of 1").is_some());
+    shot(&mut h, "busca");
+    click(&mut h, "Sent");
+    assert!(h.query_by_label_contains("--url 'http://127.0.0.1").is_some());
+
+    click(&mut h, "History");
+    assert_eq!(h.state().ws.history[0].status, Some(200));
+    shot(&mut h, "historico");
+    h.state_mut().save_now();
+    let saved: Workspace = serde_json::from_slice(&std::fs::read(dir.0.join("workspace.json")).unwrap()).unwrap();
+    assert_eq!(saved, h.state().ws);
+}
+
+#[test]
+fn pasting_curl_in_the_url_fills_the_request() {
+    let (mut h, _d) = start(None);
+    shot(&mut h, "vazio");
+    click(&mut h, "New request");
+    h.get_by_label("URL").focus();
+    h.run_steps(2);
+    h.event(Event::Paste("curl -X PUT 'https://h/v1/itens/9?x=1' \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"a\":1}'".into()));
+    h.run_steps(4);
+    let r = active(&h);
+    assert_eq!((r.method.as_str(), r.url.as_str(), r.name.as_str()), ("PUT", "https://h/v1/itens/9?x=1", "9"));
+    assert_eq!((r.body.mode, r.body.text.as_str()), (BodyMode::Json, "{\"a\":1}"));
+}
+
+#[test]
+fn typing_url_creates_params_and_autocomplete_inserts_variables() {
+    let (mut h, _d) = start(Some(sample(1)));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    h.run_steps(4);
+    assert_eq!(h.state().ws.ancestors(active(&h).id).last().unwrap().name, "Usuários");
+    h.get_by_label("URL").focus();
+    h.run_steps(2);
+    h.event(Event::Text("{{bas".into()));
+    h.run_steps(3);
+    shot(&mut h, "autocompletar");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(active(&h).url, "{{baseUrl}}");
+    h.event(Event::Text("/a/:codigo?q=1".into()));
+    h.run_steps(3);
+    let r = active(&h);
+    assert_eq!(r.url, "{{baseUrl}}/a/:codigo?q=1");
+    assert_eq!((r.path_params[0].key.as_str(), r.params[0].key.as_str()), ("codigo", "q"));
+    h.get_by_label("Value 1").focus();
+    h.run_steps(2);
+    h.event(Event::Text("2".into()));
+    h.run_steps(3);
+    let url = active(&h).url;
+    assert!(url.ends_with("q=12") || url.ends_with("q=21"), "{url}");
+    h.get_by_label("Parameter 2").focus();
+    h.run_steps(2);
+    h.event(Event::Text("nov".into()));
+    h.run_steps(2);
+    h.event(Event::Text("o".into()));
+    h.run_steps(3);
+    assert!(active(&h).url.ends_with("&novo"), "{}", active(&h).url);
+    // Faltando o parâmetro nomeado: explica em vez de enviar errado.
+    click(&mut h, "Send");
+    assert!(h.query_by_label("No value: :codigo").is_some() && h.query_by_label("Not sent").is_some());
+    shot(&mut h, "erro");
+}
+
+#[test]
+fn folders_dialogs_and_deletion() {
+    let (mut h, _d) = start(Some(sample(1)));
+    click(&mut h, "Criar pedido");
+    h.get_by_label("Body (JSON)").click();
+    h.run_steps(4);
+    shot(&mut h, "corpo");
+    click(&mut h, "Catálogo");
+    shot(&mut h, "graphql");
+    click(&mut h, "Auth");
+    assert!(h.query_by_label("Inherited from folder “API Loja”: Bearer token").is_some());
+    click(&mut h, "Environments");
+    shot(&mut h, "ambientes");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    click(&mut h, "$ Generators");
+    shot(&mut h, "geradores");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    click(&mut h, "Settings");
+    shot(&mut h, "configuracoes");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+
+    h.get_by_label("Usuários").click_secondary();
+    h.run_steps(4);
+    shot(&mut h, "menu");
+    click(&mut h, "Variables, auth and scripts…");
+    shot(&mut h, "pasta");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    h.get_by_label("Usuários").click_secondary();
+    h.run_steps(4);
+    click(&mut h, "Delete…");
+    assert!(h.query_by_label_contains("2 requests").is_some());
+    click(&mut h, "Delete");
+    assert!(h.query_by_label("Usuários").is_none());
+    assert_eq!(h.state().ws.open_tabs.len(), 2);
+    h.get_by_label("Light theme").click();
+    h.run_steps(4);
+    shot(&mut h, "claro");
+}
+
+#[test]
+fn drag_request_into_another_folder() {
+    let (mut h, _d) = start(Some(sample(1)));
+    let from = h.get_by_label("Remover usuário").rect().center();
+    let to = h.get_by_label("Pedidos").rect().center();
+    h.drag_at(from);
+    h.run_steps(2);
+    for t in [0.3, 0.7, 1.0] {
+        h.hover_at(from + (to - from) * t);
+        h.run_steps(2);
+    }
+    shot(&mut h, "arrastar");
+    h.drop_at(to);
+    h.run_steps(4);
+    let Node::Folder(api) = &h.state().ws.items[0] else { panic!() };
+    let Node::Folder(orders) = &api.items[1] else { panic!() };
+    assert_eq!(orders.items.last().unwrap().name(), "Remover usuário");
+}
+
+#[test]
+fn double_click_renames() {
+    let (mut h, _d) = start(Some(sample(1)));
+    let pos = h.get_by_label("Remover usuário").rect().center();
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            h.event(Event::PointerMoved(pos));
+            h.run_steps(1);
+            h.event(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+    }
+    h.run_steps(4);
+    h.event(Event::Text("Apagar".into()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert!(h.query_all_by_label("Apagar").count() == 2 && h.query_by_label("Remover usuário").is_none());
+}
+
+#[test]
+fn websocket_conversation() {
+    use futures_util::{SinkExt, StreamExt};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = l.local_addr().unwrap().port();
+    rt.spawn(async move {
+        let (s, _) = l.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        while let Some(Ok(m)) = ws.next().await {
+            if m.is_text() {
+                ws.send(format!("eco {}", m.to_text().unwrap()).into()).await.unwrap();
+            }
+        }
+    });
+    let r = Request {
+        name: "Eco".into(),
+        protocol: Protocol::WebSocket,
+        url: format!("ws://127.0.0.1:{port}/"),
+        ws_message: "{\"oi\": {{n}}}".into(),
+        ..Default::default()
+    };
+    let id = r.id;
+    let (mut h, _d) = start(Some(Workspace {
+        items: vec![Node::Request(Box::new(r))],
+        globals: vec![KeyValue::new("n", "7")],
+        open_tabs: vec![id],
+        active_tab: Some(id),
+        ..Default::default()
+    }));
+    click(&mut h, "Connect");
+    wait(&mut h, "conexão", |h| h.query_by_label("Connected").is_some());
+    click(&mut h, "Send");
+    wait(&mut h, "eco", |h| h.query_by_label("eco {\"oi\": 7}").is_some());
+    shot(&mut h, "websocket");
+    click(&mut h, "Disconnect");
+    wait(&mut h, "fim", |h| h.query_by_label("Disconnected").is_some());
+    assert_eq!(h.state().ws.history.len(), 1);
+}
+
+#[test]
+fn scripts_run_around_the_request() {
+    let mut ws = sample(server());
+    let id = ws.active_tab.unwrap();
+    let Node::Folder(api) = &mut ws.items[0] else { panic!() };
+    api.scripts.pre = "console.log('folder', pm.info.requestName);".into();
+    let r = ws.request_mut(id).unwrap();
+    r.url = "{{baseUrl}}/users/:id?sig={{signature}}".into();
+    r.scripts.pre = "// Signs the request before sending\nconst id = pm.environment.get(\"userId\");\nconst signature = CryptoJS.HmacSHA256(id, \"secret\").toString();\n\npm.variables.set(\"signature\", signature.slice(0, 8));\npm.request.headers.upsert({ key: \"X-Sign\", value: signature });\nconsole.log(\"signed\", id);\n".into();
+    r.scripts.post = "const data = pm.response.json();\npm.environment.set(\"line\", data.linha);\npm.test(\"Status is 200\", () => pm.response.to.have.status(200));\npm.test(\"Sends the signature\", () => {\n  pm.expect(pm.request.url.toString()).to.include(\"sig=\" + pm.variables.get(\"signature\"));\n  pm.expect(pm.request.headers.get(\"authorization\")).to.equal(\"Bearer abc123\");\n});\npm.test(\"Has three items\", () => {\n  pm.expect(data.itens).to.have.lengthOf(4);\n});\nconsole.warn(\"done in\", pm.response.responseTime > 0);\n".into();
+    let before = r.clone();
+    let (mut h, _d) = start(Some(ws));
+    click(&mut h, "Scripts (2)");
+    click(&mut h, "Send");
+    wait(&mut h, "testes", |h| h.query_by_label("Tests (2/3)").is_some());
+    shot(&mut h, "script-antes");
+    let ws = &h.state().ws;
+    let vars = &ws.active_environment().unwrap().variables;
+    let line = &vars.iter().find(|v| v.key == "line").unwrap().value;
+    assert!(line.starts_with("GET /users/42?sig=") && line.len() == "GET /users/42?sig=12345678 HTTP/1.1".len(), "{line}");
+    // O script muda o que é enviado, não a request salva.
+    assert_eq!(ws.request(id).unwrap(), &before);
+    assert_eq!(ws.history.len(), 1);
+    click(&mut h, "Post-response •");
+    click(&mut h, "Tests (2/3)");
+    assert!(h.query_by_label_contains("to have a length of 4, but got 3").is_some());
+    shot(&mut h, "script-testes");
+    click(&mut h, "Console (3)");
+    assert!(h.query_by_label("folder Buscar usuário").is_some() && h.query_by_label("signed 42").is_some());
+    shot(&mut h, "script-console");
+    click(&mut h, "Response");
+    assert!(h.query_by_label_contains("x-sign").is_some());
+
+    h.get_by_label("Post-response script").focus();
+    h.run_steps(2);
+    h.event(Event::Text("\npm.env".into()));
+    h.run_steps(3);
+    shot(&mut h, "script-autocompletar");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(active(&h).scripts.post.contains("\npm.environment.get(\"\")"), "{}", active(&h).scripts.post);
+}
+
+#[test]
+fn failing_pre_script_blocks_and_skip_does_not_send() {
+    let mut ws = sample(1);
+    let id = ws.active_tab.unwrap();
+    ws.request_mut(id).unwrap().scripts.pre = "console.log('here');\nboom();".into();
+    let (mut h, _d) = start(Some(ws));
+    click(&mut h, "Send");
+    wait(&mut h, "erro", |h| h.query_by_label("The pre-request script failed, so nothing was sent").is_some());
+    assert!(h.query_by_label("here").is_some());
+    assert!(h.state().ws.history.is_empty());
+    shot(&mut h, "script-erro");
+    h.state_mut().ws.request_mut(id).unwrap().scripts.pre = "pm.execution.skipRequest()".into();
+    click(&mut h, "Send");
+    wait(&mut h, "pulada", |h| h.query_by_label_contains("chose not to send").is_some());
+    h.state_mut().ws.request_mut(id).unwrap().scripts.pre = "setInterval(() => {}, 10)".into();
+    click(&mut h, "Send");
+    wait(&mut h, "rodando", |h| h.query_by_label_contains("Running the script").is_some());
+    click(&mut h, "Cancel");
+    assert!(h.query_by_label("Script cancelled by you").is_some());
+}
+
+fn type_in(h: &mut Harness<App>, label: &str, text: &str) {
+    h.get_by_label(label).focus();
+    h.run_steps(2);
+    h.event(Event::Text(text.into()));
+    h.run_steps(3);
+}
+
+fn tab_menu(h: &mut Harness<App>, name: &str, item: &str) {
+    // As abas ficam à direita da barra lateral, acima do título.
+    let pos = h.get_all_by_label(name).map(|n| n.rect().center()).find(|p| p.x > 280.0 && p.y < 90.0).unwrap();
+    for pressed in [true, false] {
+        h.event(Event::PointerMoved(pos));
+        h.event(Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    h.run_steps(3);
+    if item.is_empty() {
+        return;
+    }
+    h.get_all_by_label_contains(item).last().unwrap().click();
+    h.run_steps(5);
+}
+
+#[test]
+fn opening_every_tab_changes_nothing() {
+    let (mut h, _d) = start(Some(sample(1)));
+    for name in ["Criar pedido", "Catálogo", "Eventos", "Remover usuário", "Buscar usuário"] {
+        click(&mut h, name);
+        for tab in ["Headers", "Auth", "Scripts", "Notes"] {
+            if h.query_by_label(tab).is_some() {
+                click(&mut h, tab);
+            }
+        }
+    }
+    assert!(h.state().ws.drafts.is_empty());
+}
+
+#[test]
+fn edits_are_drafts_until_ctrl_s() {
+    let (mut h, dir) = start(Some(sample(1)));
+    let id = h.state().ws.active_tab.unwrap();
+    let original = active(&h);
+    type_in(&mut h, "URL", "X");
+    assert_ne!(active(&h).url, original.url);
+    assert_eq!(h.state().ws.request(id), Some(&original), "a salva fica como estava");
+    shot(&mut h, "rascunho");
+
+    // Reabrir o app mantém o rascunho, ainda sem salvar.
+    h.state_mut().save_now();
+    let file = || -> Workspace { serde_json::from_slice(&std::fs::read(dir.0.join("workspace.json")).unwrap()).unwrap() };
+    let (again, _d2) = start(Some(file()));
+    assert!(again.state().ws.unsaved(id) && again.state().ws.request(id) == Some(&original));
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.run_steps(4);
+    assert!(h.state().ws.drafts.is_empty());
+    assert!(h.state().ws.request(id).unwrap().url.contains('X'));
+    h.state_mut().save_now();
+    assert!(file().request(id).unwrap().url.contains('X'));
+}
+
+#[test]
+fn closing_asks_about_unsaved_changes() {
+    let (mut h, _d) = start(Some(sample(1)));
+    let id = h.state().ws.active_tab.unwrap();
+    let original = active(&h);
+    type_in(&mut h, "URL", "X");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    h.run_steps(4);
+    assert!(h.query_by_label("Save the changes to “Buscar usuário”?").is_some());
+    shot(&mut h, "fechar");
+    click(&mut h, "Cancel");
+    assert!(h.state().ws.open_tabs.contains(&id) && h.state().ws.unsaved(id));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    h.run_steps(4);
+    click(&mut h, "Don't save");
+    assert!(!h.state().ws.open_tabs.contains(&id) && h.state().ws.drafts.is_empty());
+    assert_eq!(h.state().ws.request(id), Some(&original));
+}
+
+#[test]
+fn new_tab_is_saved_into_a_chosen_folder() {
+    let (mut h, _d) = start(Some(sample(1)));
+    let tree = h.state().ws.items.clone();
+    click(&mut h, "New tab (Ctrl+T)");
+    let id = h.state().ws.active_tab.unwrap();
+    assert_eq!((h.state().ws.open_tabs.len(), h.state().ws.open_tabs[3]), (4, id));
+    assert_eq!(h.state().ws.items, tree, "só entra na árvore ao salvar");
+    // Intocada, fecha sem perguntar.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    h.run_steps(4);
+    assert_eq!(h.state().ws.open_tabs.len(), 3);
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::T);
+    h.run_steps(4);
+    let id = h.state().ws.active_tab.unwrap();
+    type_in(&mut h, "URL", "https://h/x");
+    shot(&mut h, "aba-nova");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.run_steps(5);
+    h.event(Event::Text(" 2".into()));
+    h.run_steps(3);
+    shot(&mut h, "salvar-como");
+    h.get_all_by_label("Pedidos").last().unwrap().click();
+    h.run_steps(3);
+    h.get_all_by_label("Save").last().unwrap().click();
+    h.run_steps(5);
+    let ws = &h.state().ws;
+    assert_eq!(ws.ancestors(id).last().unwrap().name, "Pedidos");
+    assert_eq!((ws.request(id).unwrap().name.as_str(), ws.request(id).unwrap().url.as_str()), ("New request 2", "https://h/x"));
+    assert!(ws.drafts.is_empty() && ws.open_tabs.contains(&id));
+}
+
+#[test]
+fn tab_context_menu() {
+    let (mut h, _d) = start(Some(sample(1)));
+    let tabs = h.state().ws.open_tabs.clone();
+    type_in(&mut h, "URL", "X");
+    tab_menu(&mut h, "Criar pedido", "");
+    shot(&mut h, "menu-aba");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    tab_menu(&mut h, "Criar pedido", "Close tabs to the right");
+    assert_eq!(h.state().ws.open_tabs, tabs[..2]);
+    tab_menu(&mut h, "Criar pedido", "Close saved");
+    assert_eq!(h.state().ws.open_tabs, tabs[..1]);
+    tab_menu(&mut h, "Buscar usuário", "Discard changes");
+    assert!(h.state().ws.drafts.is_empty());
+}
+
+#[test]
+fn close_all_saving_or_not() {
+    for save in [true, false] {
+        let (mut h, _d) = start(Some(sample(1)));
+        let first = h.state().ws.active_tab.unwrap();
+        type_in(&mut h, "URL", "Y");
+        click(&mut h, "New tab (Ctrl+T)");
+        type_in(&mut h, "URL", "https://novo");
+        let new = h.state().ws.active_tab.unwrap();
+        if save {
+            tab_menu(&mut h, "Criar pedido", "");
+            h.get_by_label("Close all").click();
+            h.run_steps(5);
+            assert!(h.query_by_label("Save the changes to 2 requests?").is_some());
+            h.get_all_by_label("Save").last().unwrap().click();
+            h.run_steps(5);
+            assert!(h.query_by_label("Save request").is_some());
+            h.get_all_by_label("Save").last().unwrap().click();
+            h.run_steps(5);
+        } else {
+            tab_menu(&mut h, "Criar pedido", "Close all without saving");
+        }
+        let ws = &h.state().ws;
+        assert!(ws.open_tabs.is_empty() && ws.drafts.is_empty());
+        assert_eq!(ws.request(first).unwrap().url.contains('Y'), save);
+        assert_eq!(ws.request(new).is_some(), save);
+    }
+}
+
+#[test]
+fn imports_swagger_from_the_docs_page() {
+    // A página é HTML; a especificação fica ao lado, como no NestJS.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = [0; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let spec = r#"{"openapi":"3.0.0","info":{"title":"Minha API"},"paths":{"/gatos/{id}":{"get":{"tags":["Gatos"],"summary":"Ver gato"}}}}"#;
+            let (status, body) = match String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap() {
+                "/docs" => ("200 OK", "<!DOCTYPE html><html><body>Swagger UI</body></html>"),
+                "/docs-json" => ("200 OK", spec),
+                _ => ("404 Not Found", ""),
+            };
+            let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let (mut h, _d) = start(None);
+    let import = |h: &mut Harness<App>, url: String| {
+        click(h, "Import");
+        click(h, "Swagger/OpenAPI from a URL…");
+        h.event(Event::Text(url));
+        h.run_steps(3);
+        shot(h, "swagger");
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+    };
+    import(&mut h, format!("http://127.0.0.1:{port}/docs#/Gatos"));
+    wait(&mut h, "importação", |h| !h.state().ws.items.is_empty());
+    let Node::Folder(api) = &h.state().ws.items[0] else { panic!() };
+    assert_eq!((api.name.as_str(), &api.variables[0]), ("Minha API", &KeyValue::new("baseUrl", format!("http://127.0.0.1:{port}"))));
+    let Node::Folder(cats) = &api.items[0] else { panic!() };
+    let Node::Request(r) = &cats.items[0] else { panic!() };
+    assert_eq!(r.url, "{{baseUrl}}/gatos/:id");
+    import(&mut h, "http://127.0.0.1:1/docs".into());
+    wait(&mut h, "erro", |h| h.query_by_label_contains("Could not import").is_some());
+}
+
+#[test]
+fn dialogs_keep_their_size_and_notes_resize() {
+    let (mut h, _d) = start(Some(sample(1)));
+    // Uma janela pequena antes não pode espremer a próxima.
+    click(&mut h, "Settings");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    click(&mut h, "$ Generators");
+    let visible = h.get_all_by_label_contains("$").filter(|n| n.rect().bottom() < 760.0).count();
+    assert!(visible > 12, "{visible}");
+    shot(&mut h, "geradores");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+
+    click(&mut h, "Notes");
+    let before = h.get_by_label("Notes text").rect().height();
+    let grip = h.get_by_label("Resize notes").rect().center();
+    h.drag_at(grip);
+    h.run_steps(2);
+    for dy in [-20.0, -60.0, -80.0] {
+        h.hover_at(grip + egui::vec2(0.0, dy));
+        h.run_steps(2);
+    }
+    h.drop_at(grip + egui::vec2(0.0, -80.0));
+    h.run_steps(4);
+    let after = h.get_by_label("Notes text").rect().height();
+    assert!((before - after - 80.0).abs() < 12.0, "{before} {after}");
+    shot(&mut h, "notas");
+}

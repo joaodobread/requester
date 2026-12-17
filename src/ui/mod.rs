@@ -1,0 +1,1022 @@
+//! Interface. Cada painel devolve `Action`s, aplicadas depois de desenhar o quadro.
+
+mod dialogs;
+mod highlight;
+mod request;
+mod response;
+mod sidebar;
+mod theme;
+mod widgets;
+
+use crate::curl;
+use crate::engine::Engine;
+use crate::i18n::set_lang;
+use crate::interop::{self, Bundle, postman};
+use crate::model::*;
+use crate::prepare::{Payload, Prepared, prepare, prepare_with};
+use crate::script::{self, Input, Outcome, Phase, ScriptJob, Session};
+use crate::storage::{Storage, write_private};
+use crate::vars::Scope;
+use dialogs::Dialog;
+use egui::{Align, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, vec2};
+use response::{Progress, ResponseState};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use widgets::{icon_button, pal, primary_button};
+
+const SAVE_DELAY: Duration = Duration::from_millis(700);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NewKind {
+    Http,
+    GraphQl,
+    WebSocket,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PickTarget {
+    Body(Uuid),
+    Part(Uuid, usize),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Action {
+    New(Option<Uuid>, NewKind),
+    /// Aba nova, fora da árvore até ser salva.
+    NewTab,
+    Save(Uuid),
+    /// Coloca uma aba nova na árvore. Com `close`, fecha a aba e segue para as outras.
+    SaveAs { id: Uuid, name: String, parent: Option<Uuid>, close: Option<Vec<Uuid>> },
+    Discard(Uuid),
+    NewFolder(Option<Uuid>),
+    Open(Uuid),
+    /// Pergunta antes se houver algo não salvo.
+    Close(Vec<Uuid>),
+    CloseWithoutSaving(Vec<Uuid>),
+    SaveAndClose(Vec<Uuid>),
+    Toggle(Uuid),
+    Rename(Uuid, String),
+    Duplicate(Uuid),
+    AskDelete(Uuid),
+    Delete(Uuid),
+    Move(Uuid, Uuid, DropPos),
+    FolderSettings(Uuid),
+    CopyCurl(Uuid),
+    Send(Uuid),
+    Cancel(Uuid),
+    ImportFile,
+    AskImportUrl,
+    ImportUrl(String),
+    ImportCurl,
+    AddImported(Box<Request>, Vec<String>),
+    ReplaceFromCurl(Uuid, String),
+    ExportBundle(Option<Uuid>),
+    ExportPostman(Option<Uuid>),
+    ExportEnvironment(Uuid),
+    PickFile(PickTarget),
+    SaveBody(Uuid),
+    Environments,
+    Variables,
+    Settings,
+    ClearCookies,
+    ClearHistory,
+    Restore(usize),
+    Toast(String),
+}
+
+enum FileEvent {
+    Import(Result<String, String>),
+    /// Baixado de um endereço.
+    Downloaded(Result<interop::Imported, String>),
+    Written(PathBuf, Result<(), String>),
+    Picked(PickTarget, PathBuf),
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    until: Instant,
+}
+
+pub struct App {
+    pub ws: Workspace,
+    storage: Storage,
+    engine: Engine,
+    responses: HashMap<Uuid, ResponseState>,
+    dialog: Dialog,
+    toasts: Vec<Toast>,
+    dirty_since: Option<Instant>,
+    sidebar: sidebar::State,
+    request_tab: request::Tab,
+    files: (Sender<FileEvent>, Receiver<FileEvent>),
+    applied_theme: Option<bool>,
+    /// Última aba trazida para a parte visível da barra.
+    revealed_tab: Option<Uuid>,
+    /// Sugestão de pasta ao salvar uma aba nova.
+    last_folder: Option<Uuid>,
+}
+
+impl App {
+    pub fn new(dir: &Path) -> std::io::Result<Self> {
+        let storage = Storage::open(dir)?;
+        let loaded = storage.load()?;
+        let mut app = Self {
+            ws: loaded.workspace.unwrap_or_default(),
+            storage,
+            engine: Engine::new()?,
+            responses: HashMap::new(),
+            dialog: Dialog::None,
+            toasts: vec![],
+            dirty_since: None,
+            sidebar: Default::default(),
+            request_tab: request::Tab::Params,
+            files: channel(),
+            applied_theme: None,
+            revealed_tab: None,
+            last_folder: None,
+        };
+        set_lang(app.ws.settings.language);
+        if let Some(notice) = loaded.notice {
+            app.toast(notice, true);
+        }
+        if !app.storage.writable() {
+            app.toast(tr!("Requester is already open in another window: nothing you change here will be saved", "O Requester já está aberto em outra janela: nada do que você mudar aqui será salvo"), true);
+        }
+        let ws = &mut app.ws;
+        let tabs = std::mem::take(&mut ws.open_tabs);
+        ws.open_tabs = tabs.into_iter().filter(|id| ws.current(*id).is_some()).collect();
+        let open = &ws.open_tabs;
+        ws.drafts.retain(|id, _| open.contains(id));
+        ws.active_tab = ws.active_tab.filter(|id| ws.open_tabs.contains(id)).or(ws.open_tabs.first().copied());
+        Ok(app)
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        let until = Instant::now() + Duration::from_secs(if error { 9 } else { 4 });
+        self.toasts.push(Toast { text: text.into(), error, until });
+    }
+
+    fn touch(&mut self) {
+        self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    pub fn save_now(&mut self) {
+        if self.dirty_since.take().is_some()
+            && let Err(e) = self.storage.save(&self.ws)
+        {
+            self.toast(trf!("Could not save: {e}", "Não foi possível salvar: {e}"), true);
+        }
+    }
+
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        if self.applied_theme != Some(self.ws.settings.dark) {
+            theme::apply(ctx, self.ws.settings.dark);
+            self.applied_theme = Some(self.ws.settings.dark);
+        }
+        set_lang(self.ws.settings.language);
+        let mut actions = vec![];
+        self.poll(ctx);
+        self.shortcuts(ctx, &mut actions);
+
+        let p = theme::palette(self.ws.settings.dark);
+        let bar = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 8));
+        egui::TopBottomPanel::top("barra").frame(bar).show(ctx, |ui| self.top_bar(ui, &mut actions));
+        let side = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(8));
+        egui::SidePanel::left("lateral").frame(side).default_width(270.0).width_range(200.0..=520.0).show(ctx, |ui| {
+            if sidebar::show(ui, &mut self.ws, &mut self.sidebar, &mut actions) {
+                self.dirty_since.get_or_insert_with(Instant::now);
+            }
+        });
+        let center = egui::Frame::new().fill(p.bg);
+        egui::CentralPanel::default().frame(center).show(ctx, |ui| self.center(ui, &mut actions));
+
+        if dialogs::show(ctx, &mut self.dialog, &mut self.ws, &mut actions) {
+            self.touch();
+        }
+        self.show_toasts(ctx);
+        self.drop_files(ctx);
+        for a in actions {
+            self.apply(ctx, a);
+        }
+
+        if let Some(since) = self.dirty_since {
+            match SAVE_DELAY.checked_sub(since.elapsed()) {
+                Some(left) => ctx.request_repaint_after(left),
+                None => self.save_now(),
+            }
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let progress: Vec<_> = self.responses.iter_mut().map(|(id, state)| (*id, state.poll())).collect();
+        for (id, progress) in progress {
+            match progress {
+                Progress::Waiting => {}
+                Progress::Finished => {
+                    if let Some(entry) = self.responses.get_mut(&id).and_then(ResponseState::take_history) {
+                        self.ws.history.insert(0, entry);
+                        self.ws.history.truncate(HISTORY_LIMIT);
+                        self.touch();
+                    }
+                    self.start_post_script(ctx, id);
+                }
+                Progress::Scripted(phase, outcome) => self.script_done(ctx, id, phase, outcome),
+            }
+        }
+        while let Ok(event) = self.files.1.try_recv() {
+            let event = match event {
+                FileEvent::Import(text) => FileEvent::Downloaded(text.and_then(|t| interop::import(&t))),
+                other => other,
+            };
+            match event {
+                FileEvent::Import(_) => {}
+                FileEvent::Downloaded(result) => match result {
+                    Ok(imported) => {
+                        self.toast(imported.summary(), false);
+                        for w in imported.warnings.clone() {
+                            self.toast(w, true);
+                        }
+                        imported.merge_into(&mut self.ws, None);
+                        self.touch();
+                    }
+                    Err(e) => self.toast(trf!("Could not import: {e}", "Não foi possível importar: {e}"), true),
+                },
+                FileEvent::Written(path, Ok(())) => self.toast(trf!("Saved to {}", "Salvo em {}", path.display()), false),
+                FileEvent::Written(path, Err(e)) => {
+                    self.toast(trf!("Could not write {}: {e}", "Não foi possível gravar {}: {e}", path.display()), true);
+                }
+                FileEvent::Picked(target, path) => {
+                    let path = path.to_string_lossy().into_owned();
+                    match target {
+                        PickTarget::Body(id) => {
+                            if let Some(mut r) = self.ws.current(id).cloned() {
+                                r.body.file = path;
+                                self.ws.edit(r);
+                            }
+                        }
+                        PickTarget::Part(id, i) => {
+                            if let Some(mut r) = self.ws.current(id).cloned()
+                                && let Some(part) = r.body.multipart.get_mut(i)
+                            {
+                                part.value = path;
+                                self.ws.edit(r);
+                            }
+                        }
+                    }
+                    self.touch();
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if !matches!(self.dialog, Dialog::None) {
+            return;
+        }
+        let hit = |key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key)));
+        if hit(Key::N) {
+            actions.push(Action::New(self.current_folder(), NewKind::Http));
+        }
+        if hit(Key::T) {
+            actions.push(Action::NewTab);
+        }
+        if hit(Key::I) {
+            actions.push(Action::ImportCurl);
+        }
+        if hit(Key::E) {
+            actions.push(Action::Environments);
+        }
+        if let Some(id) = self.ws.active_tab {
+            if hit(Key::Enter) {
+                actions.push(Action::Send(id));
+            }
+            if hit(Key::S) {
+                actions.push(Action::Save(id));
+            }
+            if hit(Key::W) {
+                actions.push(Action::Close(vec![id]));
+            }
+        }
+    }
+
+    /// Pasta da aba ativa: é onde uma nova request faz mais sentido.
+    fn current_folder(&self) -> Option<Uuid> {
+        self.ws.ancestors(self.ws.active_tab?).last().map(|f| f.id)
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let p = pal(ui);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Requester").size(16.0).strong().color(p.accent));
+            ui.add_space(8.0);
+            ui.menu_button(tr!("Import", "Importar"), |ui| {
+                if ui.button(tr!("File…", "Arquivo…")).on_hover_text(tr!("Swagger/OpenAPI, Postman v2.x, Insomnia v4/v5 or Requester", "Swagger/OpenAPI, Postman v2.x, Insomnia v4/v5 ou Requester")).clicked() {
+                    actions.push(Action::ImportFile);
+                }
+                if ui.button(tr!("Swagger/OpenAPI from a URL…", "Swagger/OpenAPI de uma URL…")).clicked() {
+                    actions.push(Action::AskImportUrl);
+                }
+                if ui.add(egui::Button::new(tr!("cURL command…", "Comando cURL…")).shortcut_text("Ctrl+I")).clicked() {
+                    actions.push(Action::ImportCurl);
+                }
+            });
+            ui.menu_button(tr!("Export", "Exportar"), |ui| {
+                if ui.button(tr!("Everything, Requester format…", "Tudo, formato Requester…")).clicked() {
+                    actions.push(Action::ExportBundle(None));
+                }
+                if ui.button(tr!("Requests, Postman format…", "Requests, formato Postman…")).clicked() {
+                    actions.push(Action::ExportPostman(None));
+                }
+                let env = self.ws.active_environment().map(|e| e.id);
+                if ui.add_enabled(env.is_some(), egui::Button::new(tr!("Active environment, Postman format…", "Ambiente ativo, formato Postman…"))).clicked() {
+                    actions.extend(env.map(Action::ExportEnvironment));
+                }
+                ui.separator();
+                ui.label(RichText::new(tr!("The files include saved tokens and passwords.", "Os arquivos incluem tokens e senhas salvos.")).small().color(p.muted));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, "⚙", tr!("Settings", "Configurações")).clicked() {
+                    actions.push(Action::Settings);
+                }
+                let dark = self.ws.settings.dark;
+                if icon_button(ui, if dark { "☀" } else { "🌙" }, if dark { tr!("Light theme", "Tema claro") } else { tr!("Dark theme", "Tema escuro") }).clicked()
+                {
+                    self.ws.settings.dark = !dark;
+                    self.touch();
+                }
+                if ui.button(tr!("$ Generators", "$ Geradores")).on_hover_text(tr!("Dynamic values, such as $uuid and $futureDate", "Valores dinâmicos, como $uuid e $futureDate")).clicked() {
+                    actions.push(Action::Variables);
+                }
+                if ui.button(tr!("Environments", "Ambientes")).on_hover_text(tr!("Edit variables (Ctrl+E)", "Editar variáveis (Ctrl+E)")).clicked() {
+                    actions.push(Action::Environments);
+                }
+                let current = self.ws.active_environment().map_or(tr!("No environment", "Sem ambiente").to_owned(), |e| e.name.clone());
+                let before = self.ws.active_env;
+                egui::ComboBox::from_id_salt("ambiente").selected_text(current).width(170.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.ws.active_env, None, tr!("No environment", "Sem ambiente"));
+                    for e in &self.ws.environments {
+                        ui.selectable_value(&mut self.ws.active_env, Some(e.id), &e.name);
+                    }
+                });
+                if before != self.ws.active_env {
+                    self.touch();
+                }
+            });
+        });
+    }
+
+    fn center(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        if !self.ws.open_tabs.is_empty() {
+            self.tabs(ui, actions);
+        }
+        let active = self.ws.active_tab.and_then(|id| self.ws.current(id)).cloned();
+        let Some(mut req) = active else {
+            self.empty(ui, actions);
+            return;
+        };
+        let id = req.id;
+        let scope = Scope::for_node(&self.ws, Some(id));
+        let busy = self.responses.get(&id).is_some_and(ResponseState::busy);
+        let inherited = request::inherited(&self.ws, &req);
+        let mut changed = false;
+
+        let frame = egui::Frame::new().inner_margin(egui::Margin::same(12));
+        let total = ui.available_height();
+        egui::TopBottomPanel::bottom("resposta")
+            .resizable(true)
+            .default_height(total * 0.48)
+            .height_range(110.0..=(total - 190.0).max(120.0))
+            .frame(frame.fill(pal(ui).panel))
+            .show_inside(ui, |ui| {
+                // Sem isto o painel encolheria para caber em respostas curtas.
+                ui.set_min_size(ui.available_size());
+                match self.responses.get_mut(&id) {
+                    Some(state) => changed |= state.show(ui, &mut req, &scope, actions),
+                    None => response::idle(ui, req.protocol),
+                }
+            });
+        egui::CentralPanel::default().frame(frame).show_inside(ui, |ui| {
+            changed |= request::show(ui, &mut req, &scope, &mut self.request_tab, busy, &inherited, actions);
+        });
+        if changed {
+            self.ws.edit(req);
+            self.touch();
+        }
+    }
+
+    fn tab_menu(&self, ui: &mut Ui, id: Uuid, actions: &mut Vec<Action>) {
+        let tabs = &self.ws.open_tabs;
+        let at = tabs.iter().position(|t| *t == id).unwrap_or(0);
+        let others: Vec<_> = tabs.iter().copied().filter(|t| *t != id).collect();
+        let right = tabs[at + 1..].to_vec();
+        let saved: Vec<_> = tabs.iter().copied().filter(|t| !self.ws.unsaved(*t)).collect();
+        let unsaved = self.ws.unsaved(id);
+        let mut item = |ui: &mut Ui, enabled: bool, text: &str, keys: &str, action: Action| {
+            let button = egui::Button::new(text);
+            let button = if keys.is_empty() { button } else { button.shortcut_text(keys) };
+            if ui.add_enabled(enabled, button).clicked() {
+                actions.push(action);
+            }
+        };
+        item(ui, self.ws.drafts.contains_key(&id), tr!("Save", "Salvar"), "Ctrl+S", Action::Save(id));
+        let can_discard = unsaved && self.ws.request(id).is_some();
+        item(ui, can_discard, tr!("Discard changes", "Descartar alterações"), "", Action::Discard(id));
+        ui.separator();
+        item(ui, true, tr!("Close", "Fechar"), "Ctrl+W", Action::Close(vec![id]));
+        item(ui, unsaved, tr!("Close without saving", "Fechar sem salvar"), "", Action::CloseWithoutSaving(vec![id]));
+        item(ui, !others.is_empty(), tr!("Close others", "Fechar outras"), "", Action::Close(others));
+        item(ui, !right.is_empty(), tr!("Close tabs to the right", "Fechar as da direita"), "", Action::Close(right));
+        item(ui, !saved.is_empty(), tr!("Close saved", "Fechar as salvas"), "", Action::Close(saved));
+        ui.separator();
+        item(ui, true, tr!("Close all", "Fechar todas"), "", Action::Close(tabs.clone()));
+        let any = tabs.iter().any(|t| self.ws.unsaved(*t));
+        item(ui, any, tr!("Close all without saving", "Fechar todas sem salvar"), "", Action::CloseWithoutSaving(tabs.clone()));
+    }
+
+    fn tabs(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let p = pal(ui);
+        let mut revealed = self.revealed_tab.filter(|id| self.ws.active_tab == Some(*id));
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 6, right: 6, top: 2, bottom: 0 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // O botão de nova aba fica fora da rolagem, sempre à vista.
+                let width = ui.available_width() - 36.0;
+                egui::ScrollArea::horizontal().id_salt("abas").max_width(width).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for id in self.ws.open_tabs.clone() {
+                        let Some(r) = self.ws.current(id) else { continue };
+                        let active = self.ws.active_tab == Some(id);
+                        let tag = sidebar::tag(r);
+                        let fill = if active { p.bg } else { p.panel };
+                        let tab = egui::Frame::new()
+                            .fill(fill)
+                            .corner_radius(egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 })
+                            .inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 4 })
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(RichText::new(tag).small().strong().color(sidebar::tag_color(r, p)));
+                                    let name: String = r.name.chars().take(28).collect();
+                                    ui.label(RichText::new(name).color(if active { p.text } else { p.muted }));
+                                    if self.ws.unsaved(id) {
+                                        ui.label(RichText::new("•").size(20.0).color(p.accent));
+                                    }
+                                    if icon_button(ui, "✖", tr!("Close tab (Ctrl+W)", "Fechar aba (Ctrl+W)")).clicked() {
+                                        actions.push(Action::Close(vec![id]));
+                                    }
+                                });
+                            });
+                        // Atrás do botão de fechar, para não roubar o clique dele.
+                        let mut rect = tab.response.rect;
+                        rect.max.x -= 32.0;
+                        let hit = ui.interact(rect, ui.id().with(("aba", id)), egui::Sense::click());
+                        if hit.clicked() {
+                            actions.push(Action::Open(id));
+                        }
+                        if hit.middle_clicked() {
+                            actions.push(Action::Close(vec![id]));
+                        }
+                        hit.context_menu(|ui| self.tab_menu(ui, id, actions));
+                        if active && self.revealed_tab != Some(id) {
+                            tab.response.scroll_to_me(None);
+                            revealed = Some(id);
+                        }
+                    }
+                });
+                if icon_button(ui, "➕", tr!("New tab (Ctrl+T)", "Nova aba (Ctrl+T)")).clicked() {
+                    actions.push(Action::NewTab);
+                }
+            });
+        });
+        self.revealed_tab = revealed;
+    }
+
+    fn empty(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.28);
+            ui.label(RichText::new(tr!("No open request", "Nenhuma request aberta")).heading());
+            ui.label(RichText::new(tr!("Create one, paste a cURL command or drop a Swagger, Postman or Insomnia file here.", "Crie uma, cole um comando cURL ou arraste um arquivo do Swagger, Postman ou Insomnia para cá.")).color(pal(ui).muted));
+            ui.add_space(12.0);
+            if primary_button(ui, tr!("New request", "Nova request"), 200.0).clicked() {
+                actions.push(Action::NewTab);
+            }
+            if ui.add(egui::Button::new(tr!("Paste cURL", "Colar cURL")).min_size(vec2(200.0, 30.0))).clicked() {
+                actions.push(Action::ImportCurl);
+            }
+            if ui.add(egui::Button::new(tr!("Import file", "Importar arquivo")).min_size(vec2(200.0, 30.0))).clicked() {
+                actions.push(Action::ImportFile);
+            }
+        });
+    }
+
+    fn show_toasts(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.toasts.retain(|t| t.until > now);
+        if self.toasts.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let p = theme::palette(self.ws.settings.dark);
+        let mut close = None;
+        egui::Area::new("avisos".into())
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                for (i, t) in self.toasts.iter().enumerate() {
+                    egui::Frame::popup(ui.style())
+                        .stroke(egui::Stroke::new(1.0, if t.error { p.red } else { p.green }))
+                        .show(ui, |ui| {
+                            ui.set_max_width(420.0);
+                            if ui.add(egui::Label::new(&t.text).wrap().sense(egui::Sense::click())).clicked() {
+                                close = Some(i);
+                            }
+                        });
+                }
+            });
+        if let Some(i) = close {
+            self.toasts.remove(i);
+        }
+    }
+
+    fn drop_files(&mut self, ctx: &egui::Context) {
+        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+            if let Some(path) = f.path {
+                let _ = self.files.0.send(FileEvent::Import(std::fs::read_to_string(&path).map_err(|e| e.to_string())));
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn open(&mut self, id: Uuid) {
+        if self.ws.current(id).is_none() {
+            return;
+        }
+        if !self.ws.open_tabs.contains(&id) {
+            self.ws.open_tabs.push(id);
+        }
+        self.ws.active_tab = Some(id);
+        self.touch();
+    }
+
+    fn close_tab(&mut self, id: Uuid) {
+        let Some(i) = self.ws.open_tabs.iter().position(|t| *t == id) else { return };
+        self.ws.open_tabs.remove(i);
+        self.ws.drafts.remove(&id);
+        if self.ws.active_tab == Some(id) {
+            self.ws.active_tab = self.ws.open_tabs.get(i.min(self.ws.open_tabs.len().saturating_sub(1))).copied();
+        }
+        self.touch();
+    }
+
+    /// Abre uma request que ainda não está na árvore.
+    fn open_unsaved(&mut self, request: Request) {
+        self.last_folder = self.current_folder().or(self.last_folder);
+        let id = request.id;
+        self.ws.drafts.insert(id, request);
+        self.open(id);
+    }
+
+    fn ask_where(&mut self, id: Uuid, close: Option<Vec<Uuid>>) {
+        let Some(name) = self.ws.current(id).map(|r| r.name.clone()) else { return };
+        let parent = self.last_folder.filter(|f| matches!(self.ws.node(*f), Some(Node::Folder(_))));
+        self.dialog = Dialog::SaveAs { id, name, parent, close, focus: true };
+    }
+
+    /// As abas novas passam, uma a uma, pela escolha da pasta.
+    fn save_and_close(&mut self, ids: Vec<Uuid>) {
+        let (homeless, rest): (Vec<_>, Vec<_>) =
+            ids.into_iter().partition(|id| self.ws.request(*id).is_none() && self.ws.unsaved(*id));
+        for id in rest {
+            self.ws.commit(id);
+            self.close_tab(id);
+        }
+        if let Some((first, others)) = homeless.split_first() {
+            self.ask_where(*first, Some(others.to_vec()));
+        }
+    }
+
+    fn insert_request(&mut self, parent: Option<Uuid>, request: Request) {
+        let id = request.id;
+        self.ws.insert(parent, Node::Request(Box::new(request)));
+        self.open(id);
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::New(parent, kind) => {
+                let mut r = Request::default();
+                match kind {
+                    NewKind::Http => {}
+                    NewKind::GraphQl => {
+                        r.name = tr!("New GraphQL query", "Nova query GraphQL").into();
+                        r.method = "POST".into();
+                        r.body.mode = BodyMode::GraphQl;
+                        self.request_tab = request::Tab::Body;
+                    }
+                    NewKind::WebSocket => {
+                        r.name = tr!("New WebSocket", "Novo WebSocket").into();
+                        r.protocol = Protocol::WebSocket;
+                    }
+                }
+                self.insert_request(parent, r);
+            }
+            Action::NewFolder(parent) => {
+                let folder = Folder::default();
+                self.sidebar.start_rename(folder.id, &folder.name);
+                self.ws.insert(parent, Node::Folder(folder));
+                self.touch();
+            }
+            Action::Open(id) => self.open(id),
+            Action::NewTab => self.open_unsaved(Request::default()),
+            Action::Save(id) => {
+                if self.ws.request(id).is_none() {
+                    self.ask_where(id, None);
+                } else if self.ws.commit(id) {
+                    self.touch();
+                    self.toast(tr!("Saved", "Salvo"), false);
+                }
+            }
+            Action::SaveAs { id, name, parent, close } => {
+                if let Some(mut r) = self.ws.drafts.remove(&id) {
+                    r.name = name;
+                    self.ws.insert(parent, Node::Request(Box::new(r)));
+                    self.last_folder = parent;
+                    self.touch();
+                }
+                if let Some(others) = close {
+                    self.close_tab(id);
+                    self.save_and_close(others);
+                }
+            }
+            Action::Discard(id) => {
+                if self.ws.request(id).is_some() && self.ws.drafts.remove(&id).is_some() {
+                    self.touch();
+                }
+            }
+            Action::Close(ids) => {
+                if ids.iter().any(|id| self.ws.unsaved(*id)) {
+                    self.dialog = Dialog::Close(ids);
+                } else {
+                    ids.into_iter().for_each(|id| self.close_tab(id));
+                }
+            }
+            Action::CloseWithoutSaving(ids) => ids.into_iter().for_each(|id| self.close_tab(id)),
+            Action::SaveAndClose(ids) => self.save_and_close(ids),
+            Action::Toggle(id) => {
+                if let Some(f) = self.ws.folder_mut(id) {
+                    f.open = !f.open;
+                    self.touch();
+                }
+            }
+            Action::Rename(id, name) => {
+                if let Some(n) = self.ws.node_mut(id).filter(|_| !name.trim().is_empty()) {
+                    *n.name_mut() = name.trim().to_owned();
+                    if let Some(mut draft) = self.ws.drafts.get(&id).cloned() {
+                        draft.name = name.trim().to_owned();
+                        self.ws.edit(draft);
+                    }
+                    self.touch();
+                }
+            }
+            Action::Duplicate(id) => {
+                if let Some(new) = self.ws.duplicate(id) {
+                    self.open(new);
+                    self.touch();
+                }
+            }
+            Action::AskDelete(id) => self.dialog = Dialog::Delete(id),
+            Action::Delete(id) => {
+                if let Some(node) = self.ws.remove(id) {
+                    let mut ids = vec![];
+                    node.request_ids(&mut ids);
+                    for id in ids {
+                        self.responses.remove(&id);
+                        self.close_tab(id);
+                    }
+                    self.touch();
+                }
+            }
+            Action::Move(id, target, pos) => {
+                if self.ws.move_node(id, target, pos) {
+                    self.touch();
+                }
+            }
+            Action::FolderSettings(id) => self.dialog = Dialog::Folder(id),
+            Action::CopyCurl(id) => {
+                let Some(r) = self.ws.current(id) else { return };
+                match prepare(&self.ws, r) {
+                    Ok(p) => {
+                        ctx.copy_text(curl::generate(&p));
+                        self.toast(tr!("cURL copied, with the variables already resolved", "cURL copiado, com as variáveis já resolvidas"), false);
+                    }
+                    Err(e) => self.toast(trf!("Could not generate the cURL: {e}", "Não foi possível gerar o cURL: {e}"), true),
+                }
+            }
+            Action::Send(id) => self.send(ctx, id),
+            Action::Cancel(id) => {
+                if let Some(s) = self.responses.get_mut(&id) {
+                    s.cancel();
+                }
+            }
+            Action::ImportFile => {
+                let tx = self.files.0.clone();
+                let ctx = ctx.clone();
+                self.engine.spawn(async move {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .set_title(tr!("Import", "Importar"))
+                        .add_filter(tr!("Collections and environments", "Coleções e ambientes"), &["json", "yaml", "yml", "txt", "sh"]);
+                    if let Some(f) = dialog.pick_file().await {
+                        let text = tokio::fs::read_to_string(f.path()).await.map_err(|e| e.to_string());
+                        let _ = tx.send(FileEvent::Import(text));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Action::AskImportUrl => self.dialog = Dialog::ImportUrl { text: String::new(), focus: true },
+            Action::ImportUrl(text) => self.import_url(ctx, text),
+            Action::ImportCurl => self.dialog = Dialog::curl(),
+            Action::AddImported(request, warnings) => {
+                let parent = self.current_folder();
+                self.insert_request(parent, *request);
+                for w in warnings {
+                    self.toast(w, true);
+                }
+            }
+            Action::ReplaceFromCurl(id, text) => match curl::parse(&text) {
+                Ok(parsed) => {
+                    if let Some(mut r) = self.ws.current(id).cloned() {
+                        let name = if DEFAULT_NAMES.contains(&r.name.as_str()) { parsed.request.name.clone() } else { r.name.clone() };
+                        let description = std::mem::take(&mut r.description);
+                        let scripts = std::mem::take(&mut r.scripts);
+                        self.ws.edit(Request { id, name, description, scripts, ..parsed.request });
+                        self.toast(tr!("Request filled in from the cURL", "Request preenchida a partir do cURL"), false);
+                        self.touch();
+                    }
+                    for w in parsed.warnings {
+                        self.toast(w, true);
+                    }
+                }
+                Err(e) => self.toast(trf!("Invalid cURL: {e}", "cURL inválido: {e}"), true),
+            },
+            Action::ExportBundle(None) => {
+                let b = Bundle::new(self.ws.items.clone(), self.ws.environments.clone(), self.ws.globals.clone());
+                self.save_json(ctx, "requester.json".into(), &b);
+            }
+            Action::ExportBundle(Some(id)) => {
+                if let Some(node) = self.ws.node(id).cloned() {
+                    let name = format!("{}.requester.json", file_name(node.name()));
+                    self.save_json(ctx, name, &Bundle::new(vec![node], vec![], vec![]));
+                }
+            }
+            Action::ExportPostman(id) => {
+                let folder = match id.and_then(|id| self.ws.node(id)) {
+                    Some(Node::Folder(f)) => f.clone(),
+                    Some(Node::Request(r)) => {
+                        Folder { name: r.name.clone(), items: vec![Node::Request(r.clone())], ..Default::default() }
+                    }
+                    None => Folder { name: "Requester".into(), items: self.ws.items.clone(), ..Default::default() },
+                };
+                let name = format!("{}.postman_collection.json", file_name(&folder.name));
+                self.save_json(ctx, name, &postman::export_collection(&folder));
+            }
+            Action::ExportEnvironment(id) => {
+                if let Some(env) = self.ws.environments.iter().find(|e| e.id == id).cloned() {
+                    let name = format!("{}.postman_environment.json", file_name(&env.name));
+                    self.save_json(ctx, name, &postman::export_environment(&env));
+                }
+            }
+            Action::PickFile(target) => {
+                let tx = self.files.0.clone();
+                let ctx = ctx.clone();
+                self.engine.spawn(async move {
+                    if let Some(f) = rfd::AsyncFileDialog::new().pick_file().await {
+                        let _ = tx.send(FileEvent::Picked(target, f.path().to_owned()));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Action::SaveBody(id) => {
+                if let Some(s) = self.responses.get(&id) {
+                    let (name, bytes) = s.download();
+                    self.save_file(ctx, name, bytes);
+                }
+            }
+            Action::Environments => self.dialog = Dialog::Environments(self.ws.active_env),
+            Action::Variables => self.dialog = Dialog::Generators,
+            Action::Settings => self.dialog = Dialog::Settings,
+            Action::ClearCookies => {
+                self.engine.clear_cookies();
+                self.toast(tr!("Cookies cleared", "Cookies apagados"), false);
+            }
+            Action::ClearHistory => {
+                self.ws.history.clear();
+                self.touch();
+            }
+            Action::Restore(i) => self.restore(i),
+            Action::Toast(t) => self.toast(t, false),
+        }
+    }
+
+    fn import_url(&mut self, ctx: &egui::Context, text: String) {
+        // Passa pelas mesmas regras de uma request, inclusive variáveis.
+        let request = Request { url: text, auth: Auth { kind: AuthKind::None, ..Default::default() }, ..Default::default() };
+        let prepared = match prepare(&self.ws, &request) {
+            Ok(p) => p,
+            Err(e) => return self.toast(trf!("Could not import: {e}", "Não foi possível importar: {e}"), true),
+        };
+        self.toast(tr!("Downloading…", "Baixando…"), false);
+        let fetcher = self.engine.fetcher(&self.ws.settings);
+        let tx = self.files.0.clone();
+        let ctx = ctx.clone();
+        self.engine.spawn(async move {
+            let mut result = Err(String::new());
+            for (i, url) in interop::openapi::candidates(&prepared.url).into_iter().enumerate() {
+                let attempt = match fetcher.get(Prepared { url: url.clone(), ..prepared.clone() }).await {
+                    Ok(f) if !(200..300).contains(&f.head.status) => Err(trf!("the server answered {}", "o servidor respondeu {}", f.head.status)),
+                    Ok(f) => interop::import_from(&String::from_utf8_lossy(&f.body), Some(&url)),
+                    // Sem conexão, os outros caminhos também falhariam.
+                    Err(e) => {
+                        if i == 0 {
+                            result = Err(e);
+                        }
+                        break;
+                    }
+                };
+                if attempt.is_ok() {
+                    result = attempt;
+                    break;
+                }
+                if i == 0 {
+                    let detail = attempt.err().unwrap_or_default();
+                    result = Err(trf!("no specification found at this address or in the usual places ({detail})", "nenhuma especificação encontrada nesse endereço nem nos lugares de costume ({detail})"));
+                }
+            }
+            let _ = tx.send(FileEvent::Downloaded(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Abre a request original se nada mudou desde o envio; senão, uma cópia ao lado.
+    fn restore(&mut self, index: usize) {
+        let Some(entry) = self.ws.history.get(index) else { return };
+        let mut request = (*entry.request).clone();
+        let id = request.id;
+        if self.ws.current(id) == Some(&request) {
+            self.open(id);
+            return;
+        }
+        if self.ws.current(id).is_none() {
+            self.open_unsaved(request);
+            return;
+        }
+        let parent = self.ws.ancestors(id).last().map(|f| f.id);
+        request.id = Uuid::new_v4();
+        request.name.push_str(tr!(" (history)", " (histórico)"));
+        self.insert_request(parent, request);
+    }
+
+    fn send(&mut self, ctx: &egui::Context, id: Uuid) {
+        let Some(request) = self.ws.current(id).cloned() else { return };
+        if let Some(state) = self.responses.get_mut(&id).filter(|s| s.busy()) {
+            // Em um WebSocket aberto, "enviar" manda a mensagem.
+            state.send_message(&request.ws_message, &Scope::for_node(&self.ws, Some(id)));
+            return;
+        }
+        let session = Session::new(&self.ws, id);
+        let sources = script::sources(&self.ws, &request, Phase::Pre);
+        if sources.is_empty() {
+            self.responses.insert(id, ResponseState::new(request.clone(), session));
+            self.launch(ctx, id, request);
+            return;
+        }
+        let mut input = Input::new(&self.ws, &session, &request, Phase::Pre, sources);
+        // Sem os valores que o script ainda vai definir, a URL pode não estar completa.
+        if let Ok(p) = prepare(&self.ws, &request) {
+            input.cookies = self.engine.cookies(&p.url).into_iter().collect();
+        }
+        let mut state = ResponseState::new(request, session);
+        state.run_script(Phase::Pre, self.script_job(ctx, input));
+        self.responses.insert(id, state);
+    }
+
+    fn script_job(&mut self, ctx: &egui::Context, input: Input) -> ScriptJob {
+        let fetcher = self.engine.fetcher(&self.ws.settings);
+        let ctx = ctx.clone();
+        ScriptJob::start(input, fetcher, Arc::new(move || ctx.request_repaint()))
+    }
+
+    /// Resolve as variáveis e manda para a rede. `request` pode ter sido alterada por um script.
+    fn launch(&mut self, ctx: &egui::Context, id: Uuid, request: Request) {
+        let Some(state) = self.responses.get_mut(&id) else { return };
+        let scope = state.session.scope(&self.ws, id);
+        let auth = self.ws.effective_auth(&request);
+        match prepare_with(&scope, &request, &auth) {
+            Ok(prepared) => {
+                let curl = curl::generate(&prepared);
+                let warning = prepared.warning.clone();
+                let sent = as_sent(&request, &prepared);
+                let ctx = ctx.clone();
+                let job = self.engine.send(prepared, &self.ws.settings, Arc::new(move || ctx.request_repaint()));
+                state.launch(job, curl, warning, sent);
+            }
+            Err(e) => state.fail(e),
+        }
+    }
+
+    fn script_done(&mut self, ctx: &egui::Context, id: Uuid, phase: Phase, mut outcome: Outcome) {
+        let Some(state) = self.responses.get_mut(&id) else { return };
+        let changed = state.session.apply(&mut self.ws, &mut outcome);
+        let request = outcome.request.take();
+        let proceed = state.record(phase, outcome);
+        if proceed && phase == Phase::Pre {
+            let original = state.request();
+            let request = match request {
+                Some(r) => Request {
+                    id,
+                    name: original.name.clone(),
+                    protocol: original.protocol,
+                    description: original.description.clone(),
+                    ..r
+                },
+                None => original.clone(),
+            };
+            self.launch(ctx, id, request);
+        }
+        if changed {
+            self.touch();
+        }
+    }
+
+    fn start_post_script(&mut self, ctx: &egui::Context, id: Uuid) {
+        let Some(state) = self.responses.get(&id) else { return };
+        let sources = script::sources(&self.ws, state.request(), Phase::Post);
+        if sources.is_empty() {
+            return;
+        }
+        let Some((sent, response, url)) = state.response_data() else { return };
+        let mut input = Input::new(&self.ws, &state.session, state.request(), Phase::Post, sources);
+        input.cookies = response.cookies();
+        if let Ok(url) = url.parse() {
+            input.cookies.extend(self.engine.cookies(&url));
+        }
+        input.request = sent;
+        input.response = Some(response);
+        let job = self.script_job(ctx, input);
+        if let Some(state) = self.responses.get_mut(&id) {
+            state.run_script(Phase::Post, job);
+        }
+    }
+
+    fn save_json(&mut self, ctx: &egui::Context, name: String, value: &impl serde::Serialize) {
+        match serde_json::to_vec_pretty(value) {
+            Ok(bytes) => self.save_file(ctx, name, bytes),
+            Err(e) => self.toast(e.to_string(), true),
+        }
+    }
+
+    fn save_file(&mut self, ctx: &egui::Context, name: String, bytes: Vec<u8>) {
+        let tx = self.files.0.clone();
+        let ctx = ctx.clone();
+        self.engine.spawn(async move {
+            if let Some(f) = rfd::AsyncFileDialog::new().set_file_name(name).save_file().await {
+                let path = f.path().to_owned();
+                let result = write_private(&path, &bytes).map_err(|e| e.to_string());
+                let _ = tx.send(FileEvent::Written(path, result));
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
+/// A request no formato dos scripts, com os valores que foram para a rede.
+fn as_sent(request: &Request, prepared: &Prepared) -> serde_json::Value {
+    let mut v = postman::request_to_json(request);
+    v["url"] = serde_json::json!({"raw": prepared.url.as_str()});
+    v["method"] = prepared.method.clone().into();
+    v["header"] = prepared.headers.iter().map(|(k, v)| serde_json::json!({"key": k, "value": v})).collect();
+    if let (Payload::Text(text), true) = (&prepared.payload, v["body"]["mode"] == "raw") {
+        v["body"]["raw"] = text.clone().into();
+    }
+    v
+}
+
+fn file_name(name: &str) -> String {
+    let clean: String =
+        name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
+    let clean = clean.trim().trim_start_matches('.').to_owned();
+    if clean.is_empty() { "export".into() } else { clean }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.ui(ctx);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.save_now();
+    }
+}

@@ -1,0 +1,452 @@
+use super::widgets::{hint, icon_button, kv_table, notes, pal, primary_button};
+use super::{Action, request};
+use crate::curl;
+use crate::i18n::Lang;
+use crate::model::*;
+use crate::vars::{GENERATORS, Scope, generate};
+use egui::{Context, Id, Modal, RichText, ScrollArea, TextEdit, Ui, vec2};
+use uuid::Uuid;
+
+pub enum Dialog {
+    None,
+    /// `None` seleciona as variáveis globais.
+    Environments(Option<Uuid>),
+    Folder(Uuid),
+    Curl { text: String, focus: bool },
+    ImportUrl { text: String, focus: bool },
+    Delete(Uuid),
+    /// Abas a fechar, com algo não salvo entre elas.
+    Close(Vec<Uuid>),
+    SaveAs { id: Uuid, name: String, parent: Option<Uuid>, close: Option<Vec<Uuid>>, focus: bool },
+    Generators,
+    Settings,
+}
+
+impl Dialog {
+    pub fn curl() -> Self {
+        Dialog::Curl { text: String::new(), focus: true }
+    }
+}
+
+/// Devolve `true` se os dados mudaram.
+pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, actions: &mut Vec<Action>) -> bool {
+    if matches!(dialog, Dialog::None) {
+        return false;
+    }
+    let mut close = false;
+    let mut changed = false;
+    // Cada janela guarda o próprio tamanho; com um nome só, a menor espremeria as outras.
+    let response = Modal::new(Id::new(("dialogo", std::mem::discriminant(dialog)))).frame(egui::Frame::popup(&ctx.style()).inner_margin(16)).show(ctx, |ui| match dialog {
+        Dialog::None => {}
+        Dialog::Environments(selected) => changed = environments(ui, ws, selected, actions, &mut close),
+        Dialog::Folder(id) => changed = folder(ui, ws, *id, &mut close),
+        Dialog::Curl { text, focus } => import_curl(ui, text, focus, actions, &mut close),
+        Dialog::ImportUrl { text, focus } => import_url(ui, text, focus, actions, &mut close),
+        Dialog::Delete(id) => delete(ui, ws, *id, actions, &mut close),
+        Dialog::Close(ids) => close_tabs(ui, ws, ids, actions, &mut close),
+        Dialog::SaveAs { id, name, parent, close: then, focus } => {
+            if save_as(ui, ws, name, parent, focus, &mut close) {
+                actions.push(Action::SaveAs { id: *id, name: name.trim().to_owned(), parent: *parent, close: then.take() });
+            }
+        }
+        Dialog::Generators => generators(ui, actions, &mut close),
+        Dialog::Settings => changed = settings(ui, &mut ws.settings, actions, &mut close),
+    });
+    if close || response.should_close() {
+        *dialog = Dialog::None;
+    }
+    changed
+}
+
+fn title(ui: &mut Ui, text: &str, close: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.heading(text);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            *close |= icon_button(ui, "✖", tr!("Close", "Fechar")).clicked();
+        });
+    });
+    ui.add_space(6.0);
+}
+
+fn environments(
+    ui: &mut Ui,
+    ws: &mut Workspace,
+    selected: &mut Option<Uuid>,
+    actions: &mut Vec<Action>,
+    close: &mut bool,
+) -> bool {
+    ui.set_width(820.0_f32.min(ui.ctx().content_rect().width() - 80.0));
+    title(ui, tr!("Environments and variables", "Ambientes e variáveis"), close);
+    let mut changed = false;
+    if selected.is_some_and(|id| !ws.environments.iter().any(|e| e.id == id)) {
+        *selected = None;
+    }
+    let scope = Scope::for_node(ws, None);
+    let height = 400.0_f32.min(ui.ctx().content_rect().height() - 180.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui(vec2(180.0, height), |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(180.0);
+                ScrollArea::vertical().id_salt("lista").max_height(height - 40.0).min_scrolled_height(height - 40.0).show(ui, |ui| {
+                    ui.selectable_value(selected, None, tr!("Globals", "Globais"));
+                    for e in &ws.environments {
+                        ui.selectable_value(selected, Some(e.id), &e.name);
+                    }
+                });
+                if ui.button(tr!("➕ New environment", "➕ Novo ambiente")).clicked() {
+                    let e = Environment::default();
+                    *selected = Some(e.id);
+                    ws.active_env.get_or_insert(e.id);
+                    ws.environments.push(e);
+                    changed = true;
+                }
+            });
+        });
+        ui.separator();
+        ui.vertical(|ui| {
+            ui.set_min_height(height);
+            let mut duplicate = None;
+            let mut remove = None;
+            match ws.environments.iter_mut().find(|e| Some(e.id) == *selected) {
+                Some(env) => {
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(TextEdit::singleline(&mut env.name).desired_width(240.0).margin(vec2(8.0, 5.0))).changed();
+                        if ui.button(tr!("Duplicate", "Duplicar")).clicked() {
+                            duplicate = Some(env.clone());
+                        }
+                        if ui.button(tr!("Export…", "Exportar…")).clicked() {
+                            actions.push(Action::ExportEnvironment(env.id));
+                        }
+                        let ask = Id::new(("excluir ambiente", env.id));
+                        let armed: bool = ui.data(|d| d.get_temp(ask)).unwrap_or(false);
+                        let label = if armed { tr!("Confirm deletion", "Confirmar exclusão") } else { tr!("Delete", "Excluir") };
+                        if ui.button(RichText::new(label).color(pal(ui).red)).clicked() {
+                            if armed {
+                                remove = Some(env.id);
+                            }
+                            ui.data_mut(|d| d.insert_temp(ask, !armed));
+                        }
+                    });
+                    ScrollArea::vertical().id_salt(env.id).max_height(height - 70.0).min_scrolled_height(height - 70.0).show(ui, |ui| {
+                        changed |= kv_table(ui, Id::new(env.id), &mut env.variables, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
+                    });
+                }
+                None => {
+                    ui.label(RichText::new(tr!("Always available, in any environment.", "Valem sempre, em qualquer ambiente.")).color(pal(ui).muted));
+                    ScrollArea::vertical().id_salt("globais").max_height(height - 70.0).min_scrolled_height(height - 70.0).show(ui, |ui| {
+                        changed |= kv_table(ui, Id::new("globais"), &mut ws.globals, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
+                    });
+                }
+            }
+            ui.label(
+                RichText::new(tr!("Use as {{name}}. If a name repeats, the order is: active environment, then the nearest folder, then globals.", "Use como {{nome}}. Se o nome se repete, vale: ambiente ativo, depois a pasta mais próxima, depois globais."))
+                    .small()
+                    .color(pal(ui).muted),
+            );
+            if let Some(mut e) = duplicate {
+                e.id = Uuid::new_v4();
+                e.name.push_str(tr!(" (copy)", " (cópia)"));
+                *selected = Some(e.id);
+                ws.environments.push(e);
+                changed = true;
+            }
+            if let Some(id) = remove {
+                ws.environments.retain(|e| e.id != id);
+                if ws.active_env == Some(id) {
+                    ws.active_env = None;
+                }
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
+fn folder(ui: &mut Ui, ws: &mut Workspace, id: Uuid, close: &mut bool) -> bool {
+    ui.set_width(660.0_f32.min(ui.ctx().content_rect().width() - 80.0));
+    let mut scope = Scope::for_node(ws, Some(id));
+    let Some(f) = ws.folder_mut(id) else {
+        *close = true;
+        return false;
+    };
+    scope.add(&f.name, &f.variables);
+    title(ui, &trf!("Folder “{}”", "Pasta “{}”", f.name), close);
+    let mut changed = false;
+    let height = 480.0_f32.min(ui.ctx().content_rect().height() - 160.0);
+    ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+        ui.label(RichText::new(tr!("Variables", "Variáveis")).strong());
+        ui.label(RichText::new(tr!("Available to everything inside this folder.", "Disponíveis para tudo que está dentro desta pasta.")).small().color(pal(ui).muted));
+        changed |= kv_table(ui, Id::new(("pasta", id)), &mut f.variables, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
+        ui.add_space(10.0);
+        ui.label(RichText::new(tr!("Auth", "Autenticação")).strong());
+        ui.label(RichText::new(tr!("Used by requests that inherit from the folder.", "Usada pelas requests que herdam da pasta.")).small().color(pal(ui).muted));
+        changed |= request::auth_editor(ui, Id::new(("pasta auth", id)), &mut f.auth, &scope);
+        ui.add_space(10.0);
+        ui.label(RichText::new("Scripts").strong());
+        let about = tr!(
+            "Run for every request inside this folder, before the request's own scripts.",
+            "Rodam para toda request dentro desta pasta, antes dos scripts da própria request."
+        );
+        ui.label(RichText::new(about).small().color(pal(ui).muted));
+        ui.scope(|ui| {
+            ui.set_max_height(150.0);
+            changed |= request::scripts_editor(ui, Id::new(("pasta scripts", id)), &mut f.scripts, true, &scope);
+        });
+        ui.add_space(10.0);
+        ui.label(RichText::new(tr!("Notes", "Notas")).strong());
+        changed |= notes(ui, Id::new("notas da pasta"), &mut f.description, Some(70.0), "");
+    });
+    changed
+}
+
+fn import_curl(ui: &mut Ui, text: &mut String, focus: &mut bool, actions: &mut Vec<Action>, close: &mut bool) {
+    ui.set_width(640.0_f32.min(ui.ctx().content_rect().width() - 80.0));
+    title(ui, tr!("Import cURL", "Importar cURL"), close);
+    ui.label(RichText::new(tr!("You can also paste the command straight into the URL field.", "Também dá para colar o comando direto no campo de URL.")).color(pal(ui).muted));
+    ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).show(ui, |ui| {
+        let field = TextEdit::multiline(text)
+            .code_editor()
+            .desired_rows(10)
+            .desired_width(f32::INFINITY)
+            .margin(vec2(8.0, 6.0))
+            .hint_text(hint(ui, tr!("curl https://api.example.com/users -H 'Accept: application/json'", "curl https://api.exemplo.com/users -H 'Accept: application/json'")));
+        let r = ui.add(field);
+        if std::mem::take(focus) {
+            r.request_focus();
+        }
+    });
+    let parsed = (!text.trim().is_empty()).then(|| curl::parse(text));
+    match &parsed {
+        Some(Err(e)) => {
+            ui.label(RichText::new(trf!("Could not read the command: {e}", "Não entendi o comando: {e}")).color(pal(ui).red));
+        }
+        Some(Ok(p)) => {
+            let url: String = p.request.url.chars().take(80).collect();
+            ui.label(RichText::new(format!("{} {url}", p.request.method)).monospace().color(pal(ui).green));
+        }
+        None => {}
+    }
+    ui.add_space(6.0);
+    let ready = matches!(parsed, Some(Ok(_)));
+    let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+    let clicked = ui.add_enabled_ui(ready, |ui| primary_button(ui, tr!("Create request", "Criar request"), 140.0).clicked()).inner;
+    if (clicked || enter)
+        && let Some(Ok(p)) = parsed
+    {
+        actions.push(Action::AddImported(Box::new(p.request), p.warnings));
+        *close = true;
+    }
+}
+
+fn import_url(ui: &mut Ui, text: &mut String, focus: &mut bool, actions: &mut Vec<Action>, close: &mut bool) {
+    ui.set_width(560.0_f32.min(ui.ctx().content_rect().width() - 80.0));
+    title(ui, tr!("Import Swagger/OpenAPI", "Importar Swagger/OpenAPI"), close);
+    ui.label(RichText::new(tr!("Address of the JSON/YAML file or of the Swagger page.", "Endereço do arquivo JSON/YAML ou da página do Swagger.")).color(pal(ui).muted));
+    let field = ui.add(
+        TextEdit::singleline(text).hint_text(hint(ui, "http://localhost:3000/docs")).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)),
+    );
+    super::widgets::named(&field, tr!("Address", "Endereço"));
+    if std::mem::take(focus) {
+        field.request_focus();
+    }
+    ui.add_space(8.0);
+    let ready = !text.trim().is_empty();
+    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let clicked = ui.add_enabled_ui(ready, |ui| primary_button(ui, tr!("Import", "Importar"), 120.0).clicked()).inner;
+    if ready && (clicked || enter) {
+        actions.push(Action::ImportUrl(text.trim().to_owned()));
+        *close = true;
+    }
+}
+
+fn delete(ui: &mut Ui, ws: &Workspace, id: Uuid, actions: &mut Vec<Action>, close: &mut bool) {
+    let Some(node) = ws.node(id) else {
+        *close = true;
+        return;
+    };
+    ui.set_width(380.0);
+    ui.heading(trf!("Delete “{}”?", "Excluir “{}”?", node.name()));
+    let mut ids = vec![];
+    node.request_ids(&mut ids);
+    let text = match (node, ids.len()) {
+        (Node::Folder(_), 0) => tr!("The folder has no requests.", "A pasta está sem requests.").to_owned(),
+        (Node::Folder(_), 1) => tr!("The folder and the request inside it will be deleted. This cannot be undone.", "A pasta e a request dentro dela serão apagadas. Não dá para desfazer.").to_owned(),
+        (Node::Folder(_), n) => trf!("The folder and the {n} requests inside it will be deleted. This cannot be undone.", "A pasta e as {n} requests dentro dela serão apagadas. Não dá para desfazer."),
+        _ => tr!("This cannot be undone.", "Não dá para desfazer.").to_owned(),
+    };
+    ui.label(text);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if ui.button(RichText::new(tr!("Delete", "Excluir")).color(pal(ui).red)).clicked() {
+            actions.push(Action::Delete(id));
+            *close = true;
+        }
+        *close |= ui.button(tr!("Keep", "Manter")).clicked();
+    });
+}
+
+fn close_tabs(ui: &mut Ui, ws: &Workspace, ids: &[Uuid], actions: &mut Vec<Action>, close: &mut bool) {
+    let names: Vec<_> = ids.iter().filter(|id| ws.unsaved(**id)).filter_map(|id| ws.current(*id)).map(|r| r.name.as_str()).collect();
+    ui.set_width(420.0);
+    if let [name] = names[..] {
+        ui.heading(trf!("Save the changes to “{name}”?", "Salvar as alterações de “{name}”?"));
+    } else {
+        ui.heading(trf!("Save the changes to {} requests?", "Salvar as alterações de {} requests?", names.len()));
+        for name in names.iter().take(6) {
+            ui.label(format!("• {name}"));
+        }
+        if names.len() > 6 {
+            ui.label(trf!("and {} more", "e mais {}", names.len() - 6));
+        }
+    }
+    ui.label(RichText::new(tr!("If you don't save, they will be lost.", "Se não salvar, elas serão perdidas.")).color(pal(ui).muted));
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if primary_button(ui, tr!("Save", "Salvar"), 90.0).clicked() {
+            actions.push(Action::SaveAndClose(ids.to_vec()));
+            *close = true;
+        }
+        if ui.button(RichText::new(tr!("Don't save", "Não salvar")).color(pal(ui).red)).clicked() {
+            actions.push(Action::CloseWithoutSaving(ids.to_vec()));
+            *close = true;
+        }
+        *close |= ui.button(tr!("Cancel", "Cancelar")).clicked();
+    });
+}
+
+/// Devolve `true` ao confirmar.
+fn save_as(ui: &mut Ui, ws: &Workspace, name: &mut String, parent: &mut Option<Uuid>, focus: &mut bool, close: &mut bool) -> bool {
+    fn folders<'a>(items: &'a [Node], depth: usize, out: &mut Vec<(usize, &'a Folder)>) {
+        for n in items {
+            if let Node::Folder(f) = n {
+                out.push((depth, f));
+                folders(&f.items, depth + 1, out);
+            }
+        }
+    }
+    ui.set_width(420.0);
+    title(ui, tr!("Save request", "Salvar request"), close);
+    let field = ui.add(
+        TextEdit::singleline(name).hint_text(hint(ui, tr!("Name", "Nome"))).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)),
+    );
+    super::widgets::named(&field, tr!("Name", "Nome"));
+    let opening = std::mem::take(focus);
+    if opening {
+        field.request_focus();
+    }
+    ui.add_space(6.0);
+    ui.label(tr!("Folder", "Pasta"));
+    let mut list = vec![];
+    folders(&ws.items, 0, &mut list);
+    egui::Frame::new().fill(pal(ui).field).corner_radius(6).inner_margin(6).show(ui, |ui| {
+        ScrollArea::vertical().max_height(260.0).min_scrolled_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.selectable_value(parent, None, tr!("No folder", "Sem pasta"));
+            for (depth, f) in list {
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0 * depth as f32);
+                    let r = ui.selectable_value(parent, Some(f.id), &f.name);
+                    if opening && *parent == Some(f.id) {
+                        r.scroll_to_me(None);
+                    }
+                });
+            }
+        });
+    });
+    ui.add_space(10.0);
+    let ready = !name.trim().is_empty();
+    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let mut ok = false;
+    ui.horizontal(|ui| {
+        ok = ui.add_enabled_ui(ready, |ui| primary_button(ui, tr!("Save", "Salvar"), 90.0).clicked()).inner || (ready && enter);
+        *close |= ui.button(tr!("Cancel", "Cancelar")).clicked();
+    });
+    *close |= ok;
+    ok
+}
+
+fn generators(ui: &mut Ui, actions: &mut Vec<Action>, close: &mut bool) {
+    let window = ui.ctx().content_rect().size();
+    ui.set_width((window.x * 0.7).clamp(760.0_f32.min(window.x - 80.0), 1100.0));
+    title(ui, tr!("Value generators", "Geradores de valores"), close);
+    let p = pal(ui);
+    for line in [
+        tr!("They work in the URL, params, headers, auth and body. Each use generates a new value.", "Funcionam na URL, nos parâmetros, cabeçalhos, autenticação e corpo. Cada uso gera um valor novo."),
+        tr!("Offsets: 30s, 15min, 12h, 7d, 2w, 3M (months), 1y. Formats: %d/%m/%Y, %H:%M, %Y-%m-%dT%H:%M:%S…", "Prazos: 30s, 15min, 12h, 7d, 2w, 3M (meses), 1y. Formatos: %d/%m/%Y, %H:%M, %Y-%m-%dT%H:%M:%S…"),
+        tr!("Examples: {{$futureDate(7d)}}   {{$futureDate(1M, %d/%m/%Y)}}   {{$randomInt(1, 6)}}", "Exemplos: {{$futureDate(7d)}}   {{$futureDate(1M, %d/%m/%Y)}}   {{$randomInt(1, 6)}}"),
+    ] {
+        ui.label(RichText::new(line).color(p.muted));
+    }
+    ui.add_space(6.0);
+    let height = (window.y - 260.0).max(120.0);
+    ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        egui::Grid::new("geradores").num_columns(3).striped(true).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
+            for g in GENERATORS {
+                let label = RichText::new(format!("${}{}", g.name, g.args())).monospace().color(p.known);
+                if ui.add(egui::Button::new(label).frame(false)).on_hover_text(tr!("Copy", "Copiar")).clicked() {
+                    ui.ctx().copy_text(format!("{{{{${}}}}}", g.name));
+                    actions.push(Action::Toast(trf!("{{{{${}}}}} copied", "{{{{${}}}}} copiado", g.name)));
+                }
+                // O exemplo fica fixo enquanto a janela está aberta.
+                let sample_id = Id::new(("exemplo", g.name));
+                let sample: String = ui.data(|d| d.get_temp(sample_id)).unwrap_or_else(|| {
+                    let v = generate(g.name, &[]).and_then(Result::ok).unwrap_or_default();
+                    ui.data_mut(|d| d.insert_temp(sample_id, v.clone()));
+                    v
+                });
+                ui.label(g.help());
+                let mut short: String = sample.chars().take(48).collect();
+                if short.len() < sample.len() {
+                    short.push('…');
+                }
+                ui.label(RichText::new(short).monospace().small().color(p.muted)).on_hover_text(sample);
+                ui.end_row();
+            }
+        });
+    });
+}
+
+fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mut bool) -> bool {
+    ui.set_width(480.0);
+    title(ui, tr!("Settings", "Configurações"), close);
+    let before = s.clone();
+    ui.horizontal(|ui| {
+        // Nos dois idiomas, para quem abriu o app no idioma errado.
+        ui.label(tr!("Language", "Idioma (Language)"));
+        egui::ComboBox::from_id_salt("idioma").selected_text(s.language.name()).width(180.0).show_ui(ui, |ui| {
+            for l in Lang::ALL {
+                ui.selectable_value(&mut s.language, l, l.name());
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label(tr!("Timeout without a response", "Tempo limite sem resposta"));
+        ui.add(egui::DragValue::new(&mut s.timeout_secs).range(0..=86_400).suffix(" s"));
+        ui.label(RichText::new(tr!("0 = no limit", "0 = sem limite")).small().color(pal(ui).muted));
+    });
+    ui.checkbox(&mut s.follow_redirects, tr!("Follow redirects", "Seguir redirecionamentos"));
+    ui.checkbox(&mut s.verify_tls, tr!("Verify TLS certificates", "Verificar certificados TLS"));
+    if !s.verify_tls {
+        ui.label(RichText::new(tr!("Without verification, anyone on the network can impersonate the server.", "Sem verificação, qualquer um na rede pode se passar pelo servidor.")).small().color(pal(ui).orange));
+    }
+    ui.checkbox(&mut s.bare_generators, tr!("Accept generators without braces ($uuid as well as {{$uuid}})", "Aceitar geradores sem chaves ($uuid além de {{$uuid}})"));
+    ui.checkbox(&mut s.run_scripts, tr!("Run pre-request and post-response scripts", "Executar scripts de antes e depois do envio"));
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.store_cookies, tr!("Keep cookies between requests", "Guardar cookies entre requests"));
+        if ui.button(tr!("Clear cookies", "Apagar cookies")).clicked() {
+            actions.push(Action::ClearCookies);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Proxy");
+        ui.add(
+            TextEdit::singleline(&mut s.proxy)
+                .hint_text(hint(ui, tr!("empty = system proxy; e.g. http://localhost:8888", "vazio = proxy do sistema; ex.: http://localhost:8888")))
+                .desired_width(f32::INFINITY)
+                .margin(vec2(8.0, 5.0)),
+        );
+    });
+    ui.separator();
+    let path = crate::storage::default_dir();
+    ui.label(RichText::new(trf!("Your data stays only on this computer, unencrypted, in {}", "Seus dados ficam só neste computador, sem criptografia, em {}", path.display())).small().color(pal(ui).muted));
+    before != *s
+}

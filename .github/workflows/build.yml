@@ -1,0 +1,111 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked
+
+  deb:
+    runs-on: ubuntu-latest
+    # An old distribution, so that the binary also runs on newer ones.
+    container: ubuntu:22.04
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: target
+          key: deb-ubuntu-22.04-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --release --locked
+      - run: ./packaging/deb.sh
+      - name: Install the package and check its libraries
+        run: |
+          apt-get install -y --no-install-recommends ./dist/*.deb
+          ldd /usr/bin/requester
+          ! ldd /usr/bin/requester | grep 'not found'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, deb]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v8
+        with:
+          name: deb
+          path: dist
+      - run: gh release view "$TAG" || gh release create "$TAG" --verify-tag --generate-notes
+      - run: gh release upload "$TAG" dist/*.deb --clobber
+
+  # Signed apt repository on GitHub Pages, with every released version.
+  # Needs packaging/setup-apt.sh to have been run once.
+  apt:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency: pages
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the repository
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Run packaging/setup-apt.sh once to create the signing key."; exit 1; }
+          sudo apt-get update && sudo apt-get install -y apt-utils
+          echo "$KEY" | gpg --batch --import
+          mkdir debs
+          gh release list --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' |
+            while read -r tag; do gh release download "$tag" --pattern '*.deb' --dir debs --skip-existing; done
+          ./packaging/apt-repo.sh debs site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5
