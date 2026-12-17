@@ -724,6 +724,8 @@ fn two_computers_sync_and_resolve_a_conflict() {
     sync_now(&mut b);
     shot(&mut b, "sync-conflito");
     assert!(b.query_by_label("Conflicts").is_some() && saved(&b).contains('B'));
+    // A janela cresce com a lista e só se centraliza no quadro seguinte.
+    b.run_steps(2);
     click(&mut b, "Other computer");
     click(&mut b, "Apply");
     wait(&mut b, "resolvido", idle);
