@@ -242,6 +242,12 @@ jobs:
           ./packaging/apt-repo.sh debs site
       - uses: actions/upload-pages-artifact@v5
         with:
+          # One name per attempt: leftovers of a failed one would stop the next.
+          name: github-pages-${{ github.run_attempt }}
           path: site
+      # GitHub may take a while to list what was just uploaded.
+      - run: sleep 30
       - id: deploy
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
