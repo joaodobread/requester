@@ -5,6 +5,7 @@ mod create;
 mod dialogs;
 mod docs;
 mod graphql;
+mod page;
 mod proto;
 mod highlight;
 mod kit;
@@ -121,6 +122,8 @@ pub(crate) enum Action {
     ExportEnvironment(Uuid),
     PickFile(PickTarget),
     SaveBody(Uuid),
+    /// A resposta, no navegador.
+    OpenBody(Uuid),
     Environments,
     Variables,
     Settings,
@@ -201,6 +204,7 @@ pub struct App {
     preview: Option<Preview>,
     graphql: graphql::State,
     proto: proto::State,
+    shelf: crate::browser::Shelf,
     /// Última versão publicada, e quando se perguntou por ela.
     pub latest: Option<String>,
     update_asked: Option<Instant>,
@@ -230,6 +234,7 @@ impl App {
             preview: None,
             graphql: Default::default(),
             proto: Default::default(),
+            shelf: Default::default(),
             latest: None,
             update_asked: None,
         };
@@ -1138,6 +1143,14 @@ impl App {
                 if let Some(s) = self.responses.get(&id) {
                     let (name, bytes) = s.download();
                     self.save_file(ctx, name, bytes);
+                }
+            }
+            Action::OpenBody(id) => {
+                let found = self.responses.get(&id).and_then(|s| s.for_browser());
+                match found.map(|(kind, body, from)| self.shelf.put(&kind, body, from)) {
+                    Some(Ok(url)) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+                    Some(Err(e)) => self.toast(trf!("Could not open the browser: {e}", "Não foi possível abrir o navegador: {e}"), true),
+                    None => {}
                 }
             }
             Action::Environments => self.dialog = Dialog::Environments(self.ws.active_env),

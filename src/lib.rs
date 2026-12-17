@@ -2,6 +2,7 @@
 pub mod i18n;
 
 pub mod answers;
+pub mod browser;
 pub mod checks;
 pub mod curl;
 pub mod docs;
@@ -11,6 +12,7 @@ pub mod interop;
 pub mod jsonc;
 pub mod mcp;
 pub mod model;
+pub mod page;
 pub mod prepare;
 pub mod proto;
 pub mod script;

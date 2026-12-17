@@ -1486,3 +1486,122 @@ fn a_new_version_is_announced_until_skipped() {
     click(&mut h, "Settings");
     shot(&mut h, "versao-config");
 }
+
+/// Responde conforme o caminho: uma página, um CSV, um Markdown ou uma imagem.
+fn pages_server() -> u16 {
+    use base64::Engine;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_fn(240, 90, |x, y| image::Rgb([x as u8, (y * 2) as u8, 160])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let inside = base64::engine::general_purpose::STANDARD.encode(&png);
+    let html = format!(
+        "<!doctype html><html><head><title>Loja do Bread</title><style>h1{{color:red}}</style></head><body><h1>Pedido <em>1042</em> confirmado</h1>\
+        <p>Olá, <b>Ana</b>! Seu pedido saiu às <code>14:30</code>. Acompanhe em <a href='/pedidos/1042'>esta página</a> ou fale com a <a href='https://ajuda.exemplo.com'>central de ajuda</a>.</p>\
+        <h2>Itens</h2><table><tr><th>Produto<th>Quantidade<th>Preço<tr><td>Café em grãos, torra média<td>2<td>R$ 59,80<tr><td>Filtro de papel<td>1<td>R$ 7,90</table>\
+        <h3>Próximos passos</h3><ul><li>Separação<li>Envio<ol><li>Coleta<li>Entrega</ol></ul><blockquote>Guarde este e-mail: ele é o seu comprovante.</blockquote>\
+        <img src='data:image/png;base64,{inside}'><img src='/logo.png' alt='Logo da loja'><pre>GET /pedidos/1042\nAccept: text/html</pre><script>document.write('não aparece')</script>{}</body></html>",
+        "<p>Uma linha de rodapé.</p>".repeat(400)
+    );
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = [0; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or_default().to_owned();
+            let (kind, body) = match path.as_str() {
+                "/html" => ("text/html; charset=utf-8", html.clone().into_bytes()),
+                "/csv" => ("text/csv", "nome;cidade;total\nAna;São Paulo;12,50\nBia;\"Rio; centro\";8,00\n".as_bytes().to_vec()),
+                "/md" => ("text/markdown", b"# Requester\n\nUm cliente **nativo** de APIs.\n\n1. Baixe\n2. Instale\n\n```\nrequester test\n```\n".to_vec()),
+                "/png" => ("image/png", png.clone()),
+                "/spa" => ("text/html", b"<div id=root></div><script src=/app.js></script>".to_vec()),
+                _ => ("text/plain", "uma linha bem comprida ".repeat(40).into_bytes()),
+            };
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        }
+    });
+    port
+}
+
+fn opened(h: &mut Harness<App>) -> Option<String> {
+    h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::OpenUrl(u) => Some(u.url.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn responses_as_pages() {
+    let port = pages_server();
+    let request = Request { name: "Página".into(), url: format!("http://127.0.0.1:{port}/html"), ..Default::default() };
+    let id = request.id;
+    let ws = Workspace { items: vec![Node::Request(Box::new(request))], open_tabs: vec![id], active_tab: Some(id), ..Default::default() };
+    let (mut h, _d) = start(Some(ws));
+    h.state_mut().ws.settings.side_by_side = true;
+    h.run_steps(3);
+    let go = |h: &mut Harness<App>, path: &str| {
+        let mut r = active(h);
+        r.url = format!("http://127.0.0.1:{port}/{path}");
+        h.state_mut().ws.edit(r);
+        let before = h.state().ws.history.len();
+        click(h, "Send");
+        wait(h, path, |h| h.state().ws.history.len() > before && h.query_by_label("Save to a file").is_some());
+        h.run_steps(5);
+    };
+    // Os botões da resposta ficam à direita dos da request.
+    let toggle = |h: &mut Harness<App>| {
+        h.get_all_by_label("Preview").max_by(|a, b| a.rect().left().total_cmp(&b.rect().left())).unwrap().click();
+        h.run_steps(5);
+    };
+    go(&mut h, "html");
+    assert!(h.query_by_label("Find in response").is_some(), "começa no texto original");
+    toggle(&mut h);
+    shot(&mut h, "pagina-html");
+    assert!(h.query_by_label("Pedido 1042 confirmado").is_some() && h.query_by_label("Café em grãos, torra média").is_some());
+    assert!(h.query_by_label_contains("não aparece").is_none());
+    // O link do meio do texto, com o endereço completo.
+    let text = h.get_by_label_contains("Olá, Ana").rect();
+    let mut found = None;
+    for x in (0..text.width() as i32).step_by(6) {
+        let at = text.left_top() + egui::vec2(x as f32, 10.0);
+        h.event(Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+            found = found.or(opened(&mut h));
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    assert_eq!(found, Some(format!("http://127.0.0.1:{port}/pedidos/1042")));
+    // Rolar até o fim, com alturas medidas aos poucos.
+    h.event(Event::PointerMoved(egui::pos2(1000.0, 500.0)));
+    for _ in 0..80 {
+        h.event(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -400.0), modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(20);
+    shot(&mut h, "pagina-fim");
+    assert!(h.query_by_label("Pedido 1042 confirmado").is_none() && h.query_all_by_label("Uma linha de rodapé.").count() > 5);
+
+    h.get_by_label("Open in the browser").click();
+    h.step();
+    let url = opened(&mut h).or_else(|| { h.step(); opened(&mut h) }).expect("endereço");
+    assert!(url.starts_with("http://127.0.0.1:") && !url.contains(&port.to_string()), "{url}");
+
+    // Continua como página ao enviar de novo.
+    for (path, shown) in [("csv", "Rio; centro"), ("md", "requester test"), ("spa", "This page has no text")] {
+        go(&mut h, path);
+        shot(&mut h, &format!("pagina-{path}"));
+        assert!(h.query_all_by_label(shown).count() > 0, "{path}");
+    }
+    go(&mut h, "txt");
+    assert!(h.get_by_label_contains("uma linha bem comprida").rect().height() > 40.0, "quebra as linhas");
+    go(&mut h, "png");
+    shot(&mut h, "pagina-png");
+    assert!(h.query_by_label_contains("240 × 90").is_some());
+}

@@ -1,11 +1,13 @@
 use super::kit::{self, icon, icon_button};
-use super::Action;
+use super::{Action, page};
 use super::call::Call;
 use super::highlight::{self, Syntax, format_json};
 use super::select::{self, Line, Selection};
 use super::theme::{mono, palette};
 use super::widgets::{VarEdit, pal};
 use crate::answers::Answer;
+use crate::browser;
+use crate::page::Format;
 use crate::engine::{Direction, Event, Head, Job, WsCommand, decode};
 use crate::model::{HistoryEntry, Protocol, Request};
 use crate::script::{Level, Log, Outcome, Phase, ResponseData, ScriptJob, Session, Status, Test};
@@ -58,6 +60,8 @@ struct View {
     syntax: Syntax,
     binary: bool,
     can_format: bool,
+    page: Option<page::View>,
+    picture: Option<egui::TextureHandle>,
 }
 
 #[derive(Default)]
@@ -414,7 +418,17 @@ impl ResponseState {
         (trf!("response.{ext}", "resposta.{ext}"), self.body.clone())
     }
 
-    fn build_view(&self) -> View {
+    /// Tipo e conteúdo, quando o navegador mostra melhor.
+    pub fn for_browser(&self) -> Option<(String, &[u8], &str)> {
+        let head = self.head.as_ref()?;
+        let mut ct = self.content_type();
+        if ct.is_empty() && self.view.as_ref().is_some_and(|v| v.page.as_ref().is_some_and(|p| p.format == Format::Html)) {
+            ct = "text/html".into();
+        }
+        (self.job.is_none() && !self.body.is_empty() && browser::shows(&ct)).then_some((ct, &self.body, &head.url))
+    }
+
+    fn build_view(&self, ctx: &egui::Context) -> View {
         let ct = self.content_type();
         let (text, binary) = decode(&self.body, &ct);
         let is_json = !binary
@@ -427,14 +441,18 @@ impl ResponseState {
             _ => Syntax::Plain,
         };
         let text = if is_json && !self.raw { format_json(&text) } else { text };
-        View { rows: split_rows(&text), text, syntax, binary, can_format: is_json }
+        let from = self.head.as_ref().map(|h| h.url.as_str()).unwrap_or_default();
+        let format = if binary || is_json || self.job.is_some() { None } else { crate::page::format(&ct, &text) };
+        let page = format.map(|f| page::View::new(f, &text, from));
+        let picture = if binary { page::texture(ctx, &self.body) } else { None };
+        View { rows: split_rows(&text), text, syntax, binary, can_format: is_json, page, picture }
     }
 
     pub fn show(&mut self, ui: &mut Ui, req: &mut Request, scope: &Scope, actions: &mut Vec<Action>) -> bool {
         if self.request.protocol == Protocol::WebSocket {
             return self.show_ws(ui, req, scope);
         }
-        self.summary(ui, actions);
+        let below = self.summary(ui, actions);
         if let Some(w) = &self.warning {
             kit::note(ui, kit::Tone::Warning, w);
         }
@@ -465,12 +483,16 @@ impl ResponseState {
             self.show_messages(ui);
             return false;
         }
-        let Some(head) = &self.head else {
+        if self.head.is_none() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
             ui.centered_and_justified(|ui| ui.spinner());
             return false;
-        };
+        }
         kit::line(ui);
+        if below {
+            ui.horizontal(|ui| self.tools(ui, actions));
+        }
+        let Some(head) = &self.head else { return false };
         match self.tab {
             Tab::Headers => {
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -545,8 +567,10 @@ impl ResponseState {
         });
     }
 
-    fn summary(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    /// Estado e abas. `true` se os botões não couberam ao lado e vão na linha de baixo.
+    fn summary(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
         let p = pal(ui);
+        let mut below = false;
         ui.horizontal(|ui| {
             if let Some(h) = &self.head {
                 ui.label(RichText::new(format!("{} {}", h.status, h.reason)).strong().color(p.status(h.status)));
@@ -594,65 +618,97 @@ impl ResponseState {
             } else {
                 ui.label(RichText::new(tr!("Not sent", "Não enviada")).strong().color(p.red));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if self.sending {
-                    if kit::primary(ui, tr!("Send message", "Enviar mensagem")).on_hover_text(keys!("Enter")).clicked() {
-                        actions.push(Action::Send(self.request.id));
-                    }
-                    let tip = tr!("Tell the server there are no more messages", "Avisar ao servidor que não há mais mensagens");
-                    if ui.button(tr!("Finish", "Encerrar")).on_hover_text(tip).clicked()
-                        && let Some(job) = &self.job
-                    {
-                        self.sending = false;
-                        let _ = job.ws.send(WsCommand::Close);
-                    }
-                }
-                if self.head.is_none() {
-                    return;
-                }
-                if self.tab == Tab::Console {
-                    if icon_button(ui, icon::COPY, tr!("Copy", "Copiar")).clicked() {
-                        let text: Vec<_> = self.logs.iter().map(|(_, l)| l.text.as_str()).collect();
-                        ui.ctx().copy_text(text.join("\n"));
-                        actions.push(Action::Toast(tr!("Console copied", "Console copiado").into()));
-                    }
-                    return;
-                }
-                if self.tab == Tab::Sent {
-                    if let Some(call) = &self.call
-                        && icon_button(ui, icon::TERMINAL_WINDOW, if self.request.protocol == Protocol::Grpc { tr!("Copy as grpcurl", "Copiar como grpcurl") } else { tr!("Copy as cURL", "Copiar como cURL") }).clicked()
-                    {
-                        ui.ctx().copy_text(call.curl.clone());
-                        actions.push(Action::Toast(tr!("Command copied", "Comando copiado").into()));
-                    }
-                    return;
-                }
-                if self.tab != Tab::Body || self.body.is_empty() {
-                    return;
-                }
-                if icon_button(ui, icon::DOWNLOAD_SIMPLE, tr!("Save to a file", "Salvar em um arquivo")).clicked() {
-                    actions.push(Action::SaveBody(self.request.id));
-                }
-                if self.job.is_none()
-                    && self.request.protocol != Protocol::WebSocket
-                    && icon_button(ui, icon::BOOKMARK_SIMPLE, tr!("Keep as example in the documentation, without tokens and passwords", "Guardar como exemplo na documentação, sem tokens nem senhas")).clicked()
-                {
-                    actions.push(Action::KeepExamples(vec![self.request.id]));
-                }
-                if let Some(v) = self.view.as_ref().filter(|v| !v.binary) {
-                    if icon_button(ui, icon::COPY, tr!("Copy", "Copiar")).clicked() {
-                        ui.ctx().copy_text(v.text.clone());
-                        actions.push(Action::Toast(tr!("Response copied", "Resposta copiada").into()));
-                    }
-                    if v.can_format && kit::toggle(ui, self.raw, tr!("Raw", "Bruto")).clicked() {
-                        self.raw = !self.raw;
-                        self.selected = None;
-                        self.view = None;
-                    }
-                }
-            });
+            let room = ui.available_width();
+            let id = Id::new("largura dos botões da resposta");
+            let needed = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+            below = self.head.is_some() && needed > room;
+            if !below {
+                self.tools(ui, actions);
+            }
         });
+        below
+    }
+
+    /// Os botões à direita. Guarda a largura que ocuparam, para `summary` saber se cabem.
+    fn tools(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let width = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            self.tool_buttons(ui, actions);
+            ui.min_rect().width()
+        });
+        let id = Id::new("largura dos botões da resposta");
+        if ui.data(|d| d.get_temp::<f32>(id)) != Some(width.inner) {
+            ui.data_mut(|d| d.insert_temp(id, width.inner));
+            ui.ctx().request_discard("botões da resposta");
+        }
+    }
+
+    fn tool_buttons(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if self.sending {
+            if kit::primary(ui, tr!("Send message", "Enviar mensagem")).on_hover_text(keys!("Enter")).clicked() {
+                actions.push(Action::Send(self.request.id));
+            }
+            let tip = tr!("Tell the server there are no more messages", "Avisar ao servidor que não há mais mensagens");
+            if ui.button(tr!("Finish", "Encerrar")).on_hover_text(tip).clicked()
+                && let Some(job) = &self.job
+            {
+                self.sending = false;
+                let _ = job.ws.send(WsCommand::Close);
+            }
+        }
+        if self.head.is_none() {
+            return;
+        }
+        if self.tab == Tab::Console {
+            if icon_button(ui, icon::COPY, tr!("Copy", "Copiar")).clicked() {
+                let text: Vec<_> = self.logs.iter().map(|(_, l)| l.text.as_str()).collect();
+                ui.ctx().copy_text(text.join("\n"));
+                actions.push(Action::Toast(tr!("Console copied", "Console copiado").into()));
+            }
+            return;
+        }
+        if self.tab == Tab::Sent {
+            if let Some(call) = &self.call
+                && icon_button(ui, icon::TERMINAL_WINDOW, if self.request.protocol == Protocol::Grpc { tr!("Copy as grpcurl", "Copiar como grpcurl") } else { tr!("Copy as cURL", "Copiar como cURL") }).clicked()
+            {
+                ui.ctx().copy_text(call.curl.clone());
+                actions.push(Action::Toast(tr!("Command copied", "Comando copiado").into()));
+            }
+            return;
+        }
+        if self.tab != Tab::Body || self.body.is_empty() {
+            return;
+        }
+        if icon_button(ui, icon::DOWNLOAD_SIMPLE, tr!("Save to a file", "Salvar em um arquivo")).clicked() {
+            actions.push(Action::SaveBody(self.request.id));
+        }
+        if self.job.is_none()
+            && self.request.protocol != Protocol::WebSocket
+            && icon_button(ui, icon::BOOKMARK_SIMPLE, tr!("Keep as example in the documentation, without tokens and passwords", "Guardar como exemplo na documentação, sem tokens nem senhas")).clicked()
+        {
+            actions.push(Action::KeepExamples(vec![self.request.id]));
+        }
+        if self.for_browser().is_some() && icon_button(ui, icon::BROWSER, tr!("Open in the browser", "Abrir no navegador")).clicked() {
+            actions.push(Action::OpenBody(self.request.id));
+        }
+        if let Some(v) = self.view.as_ref().filter(|v| !v.binary) {
+            if icon_button(ui, icon::COPY, tr!("Copy", "Copiar")).clicked() {
+                ui.ctx().copy_text(v.text.clone());
+                actions.push(Action::Toast(tr!("Response copied", "Resposta copiada").into()));
+            }
+            if v.page.is_some() {
+                let on = previewing(ui, self.request.id);
+                let tip = tr!("Show as a page instead of the original text", "Mostrar como página em vez do texto original");
+                if kit::toggle(ui, on, tr!("Preview", "Prévia")).on_hover_text(tip).clicked() {
+                    ui.data_mut(|d| d.insert_temp(preview_id(self.request.id), !on));
+                }
+            }
+            if v.can_format && kit::toggle(ui, self.raw, tr!("Raw", "Bruto")).clicked() {
+                self.raw = !self.raw;
+                self.selected = None;
+                self.view = None;
+            }
+        }
     }
 
     fn show_body(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -663,7 +719,7 @@ impl ResponseState {
             return;
         }
         if self.view.is_none() {
-            self.view = Some(self.build_view());
+            self.view = Some(self.build_view(ui.ctx()));
             self.find();
         }
         let Some(view) = &self.view else { return };
@@ -672,11 +728,27 @@ impl ResponseState {
             ui.label(RichText::new(text).color(p.muted));
             return;
         }
+        if let (true, Some(t)) = (view.binary, &view.picture) {
+            let [w, h] = t.size();
+            kit::help(ui, &format!("{w} × {h} · {}", size(self.body.len())));
+            ScrollArea::vertical().id_salt(("imagem", self.request.id)).auto_shrink([false, false]).show(ui, |ui| {
+                let width = ui.available_width();
+                page::picture(ui, t, width);
+            });
+            return;
+        }
         if view.binary {
             ui.label(RichText::new(trf!("Binary content ({}).", "Conteúdo binário ({}).", size(self.body.len()))).color(p.muted));
             if ui.button(tr!("Save to file…", "Salvar em arquivo…")).clicked() {
                 actions.push(Action::SaveBody(self.request.id));
             }
+            return;
+        }
+
+        if previewing(ui, self.request.id)
+            && let Some(page) = self.view.as_mut().and_then(|v| v.page.as_mut())
+        {
+            page.show(ui, Id::new(("previa", self.request.id)));
             return;
         }
 
@@ -862,6 +934,15 @@ impl ResponseState {
             select::follow(ui);
         });
     }
+}
+
+fn preview_id(request: Uuid) -> Id {
+    Id::new(("ver como página", request))
+}
+
+/// Por request, para continuar valendo ao enviar de novo.
+fn previewing(ui: &Ui, request: Uuid) -> bool {
+    ui.data(|d| d.get_temp(preview_id(request))).unwrap_or(false)
 }
 
 fn show_error(ui: &mut Ui, error: &str) {

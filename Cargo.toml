@@ -17,12 +17,15 @@ egui = "0.33"
 egui-phosphor = "0.11"
 futures-util = { version = "0.3", features = ["sink"] }
 hmac = "0.13.0"
+html5gum = "0.9"
 http = "1.6.0"
 http-body-util = "0.1.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 md-5 = "0.11.0"
 percent-encoding = "2"
 prost-reflect = { version = "0.16", features = ["serde"] }
 protox = { version = "0.10", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "charset", "gzip", "brotli", "deflate", "zstd", "multipart", "stream", "cookies", "socks", "system-proxy"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
