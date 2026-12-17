@@ -92,6 +92,11 @@ pub fn mono(size: f32) -> FontId {
 }
 
 pub fn apply(ctx: &Context, dark: bool) {
+    ctx.add_font(egui::epaint::text::FontInsert::new(
+        "phosphor",
+        egui_phosphor::Variant::Regular.font_data(),
+        vec![egui::epaint::text::InsertFontFamily { family: FontFamily::Proportional, priority: egui::epaint::text::FontPriority::Lowest }],
+    ));
     let p = palette(dark);
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
     v.override_text_color = Some(p.text);

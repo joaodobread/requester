@@ -209,6 +209,9 @@ fn typing_url_creates_params_and_autocomplete_inserts_variables() {
     let (mut h, _d) = start(Some(sample(1)));
     h.key_press_modifiers(Modifiers::COMMAND, Key::N);
     h.run_steps(4);
+    // O primeiro cartão já vem escolhido.
+    h.key_press(Key::Enter);
+    h.run_steps(4);
     assert_eq!(h.state().ws.ancestors(active(&h).id).last().unwrap().name, "Usuários");
     h.get_by_label("URL").focus();
     h.run_steps(2);
@@ -253,11 +256,11 @@ fn folders_dialogs_and_deletion() {
     shot(&mut h, "graphql");
     click(&mut h, "Auth");
     assert!(h.query_by_label("Inherited from folder “API Loja”: Bearer token").is_some());
-    click(&mut h, "Environments");
+    click(&mut h, "Environments and variables");
     shot(&mut h, "ambientes");
     h.key_press(Key::Escape);
     h.run_steps(4);
-    click(&mut h, "$ Generators");
+    click(&mut h, "Value generators");
     shot(&mut h, "geradores");
     h.key_press(Key::Escape);
     h.run_steps(4);
@@ -386,7 +389,7 @@ fn scripts_run_around_the_request() {
     // O script muda o que é enviado, não a request salva.
     assert_eq!(ws.request(id).unwrap(), &before);
     assert_eq!(ws.history.len(), 1);
-    click(&mut h, "Post-response •");
+    click(&mut h, "Post-response (•)");
     click(&mut h, "Tests (2/3)");
     assert!(h.query_by_label_contains("to have a length of 4, but got 3").is_some());
     shot(&mut h, "script-testes");
@@ -633,7 +636,7 @@ fn dialogs_keep_their_size_and_notes_resize() {
     click(&mut h, "Settings");
     h.key_press(Key::Escape);
     h.run_steps(4);
-    click(&mut h, "$ Generators");
+    click(&mut h, "Value generators");
     let visible = h.get_all_by_label_contains("$").filter(|n| n.rect().bottom() < 760.0).count();
     assert!(visible > 12, "{visible}");
     shot(&mut h, "geradores");
@@ -660,7 +663,7 @@ fn dialogs_keep_their_size_and_notes_resize() {
 fn two_computers_sync_and_resolve_a_conflict() {
     let remote = Dir(std::env::temp_dir().join(format!("requester-remoto-{}", uuid::Uuid::new_v4())));
     assert!(std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&remote.0).status().unwrap().success());
-    let idle = |h: &Harness<App>| h.query_by_label("Sync ✔").is_some();
+    let idle = |h: &Harness<App>| h.query_by_label("Synced").is_some();
     let connect = |h: &mut Harness<App>| {
         click(h, "Sync");
         h.get_by_label("Repository").focus();
@@ -675,9 +678,9 @@ fn two_computers_sync_and_resolve_a_conflict() {
         h.run_steps(4);
     };
     let sync_now = |h: &mut Harness<App>| {
-        click(h, "Sync ✔");
+        click(h, "Synced");
         click(h, "Sync now");
-        wait(h, "sincronização", |h| h.query_by_label("Sync ✔").is_some() || h.query_by_label("Conflicts").is_some());
+        wait(h, "sincronização", |h| h.query_by_label("Synced").is_some() || h.query_by_label("Conflicts").is_some());
     };
     let (mut a, _da) = start(Some(sample(1)));
     let (mut b, _db) = start(None);
@@ -686,11 +689,11 @@ fn two_computers_sync_and_resolve_a_conflict() {
     connect(&mut a);
     connect(&mut b);
     assert_eq!(saved(&a), saved(&b));
-    click(&mut b, "Sync ✔");
-    assert!(b.query_by_label("🔒 Local: token").is_some());
+    click(&mut b, "Synced");
+    assert!(b.query_by_label_contains("Local: token").is_some());
     b.key_press(Key::Escape);
     b.run_steps(4);
-    click(&mut a, "Environments");
+    click(&mut a, "Environments and variables");
     assert!(a.query_by_label_contains("Secret: the value is not synced").is_some());
     click(&mut a, "Local");
     shot(&mut a, "sync-ambientes");
@@ -803,10 +806,9 @@ fn the_eye_changes_when_hiding() {
     let ws = Workspace { items: vec![Node::Request(Box::new(r))], open_tabs: vec![id], active_tab: Some(id), ..Default::default() };
     let (mut h, _d) = start(Some(ws));
     click(&mut h, "Auth (Bearer token)");
-    // O risco é uma linha desenhada por cima do olho.
     let crossed = |h: &Harness<App>, label: &str| {
         let eye = h.get_by_label(label).rect();
-        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. } if points.iter().all(|p| eye.contains(*p))))
+        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == egui_phosphor::regular::EYE_SLASH && eye.contains_rect(t.visual_bounding_rect())))
     };
     shot(&mut h, "olho-oculto");
     assert!(crossed(&h, "Show"));
@@ -866,11 +868,11 @@ fn tests_without_code_and_suites() {
     wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
     // Escolhe a partir da resposta e acrescenta uma que falha.
     click(&mut h, "Tests");
-    click(&mut h, "➕ Add test");
+    click(&mut h, "Add test");
     click(&mut h, "From the response");
     click(&mut h, "$.ok is true");
     h.key_press(egui::Key::Escape);
-    click(&mut h, "➕ Add test");
+    click(&mut h, "Add test");
     let r = active(&h);
     assert_eq!(r.checks.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["status", "$.ok", "$."]);
     h.get_by_label("Field 3").focus();
@@ -888,7 +890,7 @@ fn tests_without_code_and_suites() {
 
     // Suíte com uma pasta e uma request avulsa.
     click(&mut h, "Suites");
-    click(&mut h, "➕ New");
+    click(&mut h, "New");
     h.run_steps(2);
     click(&mut h, "Add “Catálogo”");
     click(&mut h, "Add “Usuários”");
@@ -898,7 +900,7 @@ fn tests_without_code_and_suites() {
     click(&mut h, "Run tests");
     wait(&mut h, "fim", |h| h.query_by_label("2 passed").is_some() && h.query_by_label("1 failed").is_some());
     shot(&mut h, "suite");
-    assert!(h.query_by_label_contains("✖ $.nada exists").is_some());
+    assert!(h.query_by_label_contains("$.nada exists").is_some());
     click(&mut h, "API Loja/Usuários/Buscar usuário");
     assert_eq!(active(&h).name, "Buscar usuário");
 
@@ -968,7 +970,7 @@ fn documentation_from_requests_and_responses() {
     click(&mut h, "Send");
     wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
     h.run_steps(3);
-    click(&mut h, "Docs");
+    click(&mut h, "Documentation");
     h.run_steps(2);
     h.get_by_label("Filter routes").focus();
     h.event(Event::Text("buscar".into()));
@@ -1223,4 +1225,87 @@ fn selecting_past_the_visible_part_scrolls() {
     // Um clique desfaz a seleção.
     drag(&mut h, from, from, 2);
     assert_eq!(copied(&mut h), "");
+}
+
+#[test]
+fn new_dialog_creates_everything() {
+    let (mut h, _d) = start(Some(sample(1)));
+    let open = |h: &mut Harness<App>| {
+        click(h, "New");
+        h.run_steps(3);
+    };
+    open(&mut h);
+    shot(&mut h, "novo");
+    click(&mut h, "GraphQL");
+    assert_eq!(active(&h).body.mode, BodyMode::GraphQl);
+    open(&mut h);
+    click(&mut h, "WebSocket");
+    assert_eq!(active(&h).protocol, Protocol::WebSocket);
+    open(&mut h);
+    click(&mut h, "Environment");
+    assert_eq!(h.state().ws.environments.len(), 2);
+    shot(&mut h, "novo-ambiente");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    let folders = h.state().ws.items.len();
+    open(&mut h);
+    click(&mut h, "Folder");
+    assert_eq!(h.state().ws.items.len(), folders + 1);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    open(&mut h);
+    click(&mut h, "cURL");
+    assert!(h.query_by_label("Import cURL").is_some());
+}
+
+#[test]
+fn palette_finds_runs_and_sends() {
+    let port = server();
+    let (mut h, _d) = start(Some(sample(port)));
+    let search = |h: &mut Harness<App>, text: &str| {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::P);
+        h.run_steps(4);
+        if !text.is_empty() {
+            h.event(Event::Text(text.into()));
+            h.run_steps(4);
+        }
+    };
+    let enter = |h: &mut Harness<App>| {
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+    };
+    search(&mut h, "");
+    shot(&mut h, "comandos");
+    h.event(Event::Text("catalogo".into()));
+    h.run_steps(4);
+    shot(&mut h, "comandos-busca");
+    enter(&mut h);
+    assert_eq!(active(&h).name, "Catálogo");
+    assert!(h.query_by_label("Search").is_none());
+
+    // Comando, e a seta muda a escolha.
+    let dark = h.state().ws.settings.dark;
+    search(&mut h, "theme");
+    enter(&mut h);
+    assert_ne!(h.state().ws.settings.dark, dark);
+    search(&mut h, "new folder");
+    h.key_press(Key::ArrowUp);
+    enter(&mut h);
+    assert!(h.state().ws.items.iter().chain(h.state().ws.items.iter().flat_map(|n| if let Node::Folder(f) = n { f.items.iter() } else { [].iter() })).count() > 0);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+
+    // O que não existe pode ser criado com o nome digitado.
+    search(&mut h, "Estornar cobrança");
+    enter(&mut h);
+    assert_eq!(active(&h).name, "Estornar cobrança");
+
+    // Um cURL colado, com quebras de linha, sai para a rede.
+    search(&mut h, "");
+    h.event(Event::Paste(format!("curl -X POST 'http://127.0.0.1:{port}/colado' \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"a\": 1}}'")));
+    h.run_steps(4);
+    shot(&mut h, "comandos-curl");
+    enter(&mut h);
+    wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
+    assert_eq!((active(&h).method.as_str(), active(&h).body.text.as_str()), ("POST", "{\"a\": 1}"));
 }

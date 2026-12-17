@@ -1,5 +1,6 @@
-use super::widgets::{hint, icon_button, notes, pal, primary_button, variable_table};
-use super::{Action, docs, request, suites, sync};
+use super::kit::{self, Size, icon};
+use super::widgets::{hint, notes, pal, variable_table};
+use super::{Action, create, docs, palette, request, suites, sync};
 use crate::curl;
 use crate::i18n::Lang;
 use crate::model::*;
@@ -9,6 +10,9 @@ use uuid::Uuid;
 
 pub enum Dialog {
     None,
+    /// Com a pasta onde criar.
+    New { parent: Option<Uuid>, focus: bool },
+    Palette(palette::State),
     /// `None` seleciona as variáveis globais.
     Environments(Option<Uuid>),
     Folder(Uuid),
@@ -37,15 +41,23 @@ impl Dialog {
 }
 
 /// Devolve `true` se os dados mudaram.
-pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync::State, run: Option<&suites::Run>, actions: &mut Vec<Action>) -> bool {
+pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync::State, run: Option<&suites::Run>, now: &palette::Now, actions: &mut Vec<Action>) -> bool {
     if matches!(dialog, Dialog::None) {
         return false;
     }
     let mut close = false;
     let mut changed = false;
     // Cada janela guarda o próprio tamanho; com um nome só, a menor espremeria as outras.
-    let response = Modal::new(Id::new(("dialogo", std::mem::discriminant(dialog)))).frame(egui::Frame::popup(&ctx.style()).inner_margin(16)).show(ctx, |ui| match dialog {
+    let id = Id::new(("dialogo", std::mem::discriminant(dialog)));
+    let mut area = Modal::default_area(id);
+    if matches!(dialog, Dialog::Palette(_)) {
+        area = area.anchor(egui::Align2::CENTER_TOP, vec2(0.0, 64.0));
+    }
+    let frame = egui::Frame::popup(&ctx.style()).inner_margin(16).corner_radius(10);
+    let response = Modal::new(id).area(area).frame(frame).show(ctx, |ui| match dialog {
         Dialog::None => {}
+        Dialog::New { parent, focus } => create::dialog(ui, ws, *parent, focus, actions, &mut close),
+        Dialog::Palette(state) => palette::show(ui, ws, state, now, actions, &mut close),
         Dialog::Environments(selected) => changed = environments(ui, ws, selected, actions, &mut close),
         Dialog::Folder(id) => changed = folder(ui, ws, *id, &mut close),
         Dialog::Curl { text, focus } => import_curl(ui, text, focus, actions, &mut close),
@@ -69,16 +81,6 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync:
     changed
 }
 
-pub fn title(ui: &mut Ui, text: &str, close: &mut bool) {
-    ui.horizontal(|ui| {
-        ui.heading(text);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            *close |= icon_button(ui, "✖", tr!("Close", "Fechar")).clicked();
-        });
-    });
-    ui.add_space(6.0);
-}
-
 fn environments(
     ui: &mut Ui,
     ws: &mut Workspace,
@@ -86,8 +88,8 @@ fn environments(
     actions: &mut Vec<Action>,
     close: &mut bool,
 ) -> bool {
-    ui.set_width(820.0_f32.min(ui.ctx().content_rect().width() - 80.0));
-    title(ui, tr!("Environments and variables", "Ambientes e variáveis"), close);
+    kit::width(ui, Size::L);
+    kit::title(ui, tr!("Environments and variables", "Ambientes e variáveis"), close);
     let mut changed = false;
     if selected.is_some_and(|id| !ws.environments.iter().any(|e| e.id == id)) {
         *selected = None;
@@ -99,12 +101,22 @@ fn environments(
             ui.vertical(|ui| {
                 ui.set_width(180.0);
                 ScrollArea::vertical().id_salt("lista").max_height(height - 40.0).min_scrolled_height(height - 40.0).show(ui, |ui| {
-                    ui.selectable_value(selected, None, tr!("Globals", "Globais"));
-                    for e in &ws.environments {
-                        ui.selectable_value(selected, Some(e.id), &e.name);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let active = ws.active_env;
+                    for (id, name) in [(None, tr!("Globals", "Globais"))].into_iter().chain(ws.environments.iter().map(|e| (Some(e.id), e.name.as_str()))) {
+                        let r = kit::row(ui, *selected == id, egui::Sense::click(), name);
+                        let (mark, color) = match id {
+                            None => (icon::GLOBE, pal(ui).muted),
+                            Some(_) if id == active => (icon::CHECK_CIRCLE, pal(ui).green),
+                            Some(_) => (icon::BRACKETS_CURLY, pal(ui).muted),
+                        };
+                        kit::row_text(ui, r.rect, r.rect.left() + 4.0, mark, color, name);
+                        if r.clicked() {
+                            *selected = id;
+                        }
                     }
                 });
-                if ui.button(tr!("➕ New environment", "➕ Novo ambiente")).clicked() {
+                if kit::action(ui, icon::PLUS, tr!("New environment", "Novo ambiente")).clicked() {
                     let e = Environment::default();
                     *selected = Some(e.id);
                     ws.active_env.get_or_insert(e.id);
@@ -121,7 +133,7 @@ fn environments(
             match ws.environments.iter_mut().find(|e| Some(e.id) == *selected) {
                 Some(env) => {
                     ui.horizontal(|ui| {
-                        changed |= ui.add(TextEdit::singleline(&mut env.name).desired_width(240.0).margin(vec2(8.0, 5.0))).changed();
+                        changed |= ui.add(kit::field(ui, &mut env.name, tr!("Name", "Nome")).desired_width(240.0)).changed();
                         if ui.button(tr!("Duplicate", "Duplicar")).clicked() {
                             duplicate = Some(env.clone());
                         }
@@ -131,7 +143,7 @@ fn environments(
                         let ask = Id::new(("excluir ambiente", env.id));
                         let armed: bool = ui.data(|d| d.get_temp(ask)).unwrap_or(false);
                         let label = if armed { tr!("Confirm deletion", "Confirmar exclusão") } else { tr!("Delete", "Excluir") };
-                        if ui.button(RichText::new(label).color(pal(ui).red)).clicked() {
+                        if kit::danger(ui, label).clicked() {
                             if armed {
                                 remove = Some(env.id);
                             }
@@ -174,26 +186,26 @@ fn environments(
 }
 
 fn folder(ui: &mut Ui, ws: &mut Workspace, id: Uuid, close: &mut bool) -> bool {
-    ui.set_width(660.0_f32.min(ui.ctx().content_rect().width() - 80.0));
+    kit::width(ui, Size::M);
     let mut scope = Scope::for_node(ws, Some(id));
     let Some(f) = ws.folder_mut(id) else {
         *close = true;
         return false;
     };
     scope.add(&f.name, &f.variables);
-    title(ui, &trf!("Folder “{}”", "Pasta “{}”", f.name), close);
+    kit::title(ui, &trf!("Folder “{}”", "Pasta “{}”", f.name), close);
     let mut changed = false;
     let height = 480.0_f32.min(ui.ctx().content_rect().height() - 160.0);
     ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
-        ui.label(RichText::new(tr!("Variables", "Variáveis")).strong());
+        kit::section(ui, tr!("Variables", "Variáveis"));
         ui.label(RichText::new(tr!("Available to everything inside this folder.", "Disponíveis para tudo que está dentro desta pasta.")).small().color(pal(ui).muted));
         changed |= variable_table(ui, Id::new(("pasta", id)), &mut f.variables, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
         ui.add_space(10.0);
-        ui.label(RichText::new(tr!("Auth", "Autenticação")).strong());
+        kit::section(ui, tr!("Auth", "Autenticação"));
         ui.label(RichText::new(tr!("Used by requests that inherit from the folder.", "Usada pelas requests que herdam da pasta.")).small().color(pal(ui).muted));
         changed |= request::auth_editor(ui, Id::new(("pasta auth", id)), &mut f.auth, &scope);
         ui.add_space(10.0);
-        ui.label(RichText::new("Scripts").strong());
+        kit::section(ui, "Scripts");
         let about = tr!(
             "Run for every request inside this folder, before the request's own scripts.",
             "Rodam para toda request dentro desta pasta, antes dos scripts da própria request."
@@ -204,15 +216,15 @@ fn folder(ui: &mut Ui, ws: &mut Workspace, id: Uuid, close: &mut bool) -> bool {
             changed |= request::scripts_editor(ui, Id::new(("pasta scripts", id)), &mut f.scripts, true, &scope);
         });
         ui.add_space(10.0);
-        ui.label(RichText::new(tr!("Notes", "Notas")).strong());
+        kit::section(ui, tr!("Notes", "Notas"));
         changed |= notes(ui, Id::new("notas da pasta"), &mut f.description, Some(70.0), "");
     });
     changed
 }
 
 fn import_curl(ui: &mut Ui, text: &mut String, focus: &mut bool, actions: &mut Vec<Action>, close: &mut bool) {
-    ui.set_width(640.0_f32.min(ui.ctx().content_rect().width() - 80.0));
-    title(ui, tr!("Import cURL", "Importar cURL"), close);
+    kit::width(ui, Size::M);
+    kit::title(ui, tr!("Import cURL", "Importar cURL"), close);
     ui.label(RichText::new(tr!("You can also paste the command straight into the URL field.", "Também dá para colar o comando direto no campo de URL.")).color(pal(ui).muted));
     ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).show(ui, |ui| {
         let field = TextEdit::multiline(text)
@@ -237,10 +249,9 @@ fn import_curl(ui: &mut Ui, text: &mut String, focus: &mut bool, actions: &mut V
         }
         None => {}
     }
-    ui.add_space(6.0);
     let ready = matches!(parsed, Some(Ok(_)));
     let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-    let clicked = ui.add_enabled_ui(ready, |ui| primary_button(ui, tr!("Create request", "Criar request"), 140.0).clicked()).inner;
+    let clicked = kit::footer(ui, |ui| ui.add_enabled_ui(ready, |ui| kit::primary(ui, tr!("Create request", "Criar request")).clicked()).inner);
     if (clicked || enter)
         && let Some(Ok(p)) = parsed
     {
@@ -250,20 +261,19 @@ fn import_curl(ui: &mut Ui, text: &mut String, focus: &mut bool, actions: &mut V
 }
 
 fn import_url(ui: &mut Ui, text: &mut String, focus: &mut bool, actions: &mut Vec<Action>, close: &mut bool) {
-    ui.set_width(560.0_f32.min(ui.ctx().content_rect().width() - 80.0));
-    title(ui, tr!("Import Swagger/OpenAPI", "Importar Swagger/OpenAPI"), close);
+    kit::width(ui, Size::M);
+    kit::title(ui, tr!("Import Swagger/OpenAPI", "Importar Swagger/OpenAPI"), close);
     ui.label(RichText::new(tr!("Address of the JSON/YAML file or of the Swagger page.", "Endereço do arquivo JSON/YAML ou da página do Swagger.")).color(pal(ui).muted));
     let field = ui.add(
-        TextEdit::singleline(text).hint_text(hint(ui, "http://localhost:3000/docs")).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)),
+        kit::field(ui, text, "http://localhost:3000/docs"),
     );
     super::widgets::named(&field, tr!("Address", "Endereço"));
     if std::mem::take(focus) {
         field.request_focus();
     }
-    ui.add_space(8.0);
     let ready = !text.trim().is_empty();
     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let clicked = ui.add_enabled_ui(ready, |ui| primary_button(ui, tr!("Import", "Importar"), 120.0).clicked()).inner;
+    let clicked = kit::footer(ui, |ui| ui.add_enabled_ui(ready, |ui| kit::primary(ui, tr!("Import", "Importar")).clicked()).inner);
     if ready && (clicked || enter) {
         actions.push(Action::ImportUrl(text.trim().to_owned()));
         *close = true;
@@ -275,8 +285,8 @@ fn delete(ui: &mut Ui, ws: &Workspace, id: Uuid, actions: &mut Vec<Action>, clos
         *close = true;
         return;
     };
-    ui.set_width(380.0);
-    ui.heading(trf!("Delete “{}”?", "Excluir “{}”?", node.name()));
+    kit::width(ui, Size::S);
+    kit::title(ui, &trf!("Delete “{}”?", "Excluir “{}”?", node.name()), close);
     let mut ids = vec![];
     node.request_ids(&mut ids);
     let text = match (node, ids.len()) {
@@ -286,23 +296,22 @@ fn delete(ui: &mut Ui, ws: &Workspace, id: Uuid, actions: &mut Vec<Action>, clos
         _ => tr!("This cannot be undone.", "Não dá para desfazer.").to_owned(),
     };
     ui.label(text);
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        if ui.button(RichText::new(tr!("Delete", "Excluir")).color(pal(ui).red)).clicked() {
+    kit::footer(ui, |ui| {
+        if kit::danger(ui, tr!("Delete", "Excluir")).clicked() {
             actions.push(Action::Delete(id));
             *close = true;
         }
-        *close |= ui.button(tr!("Keep", "Manter")).clicked();
+        *close |= ui.button(tr!("Cancel", "Cancelar")).clicked();
     });
 }
 
 fn close_tabs(ui: &mut Ui, ws: &Workspace, ids: &[Uuid], actions: &mut Vec<Action>, close: &mut bool) {
     let names: Vec<_> = ids.iter().filter(|id| ws.unsaved(**id)).filter_map(|id| ws.current(*id)).map(|r| r.name.as_str()).collect();
-    ui.set_width(420.0);
+    kit::width(ui, Size::S);
     if let [name] = names[..] {
-        ui.heading(trf!("Save the changes to “{name}”?", "Salvar as alterações de “{name}”?"));
+        kit::title(ui, &trf!("Save the changes to “{name}”?", "Salvar as alterações de “{name}”?"), close);
     } else {
-        ui.heading(trf!("Save the changes to {} requests?", "Salvar as alterações de {} requests?", names.len()));
+        kit::title(ui, &trf!("Save the changes to {} requests?", "Salvar as alterações de {} requests?", names.len()), close);
         for name in names.iter().take(6) {
             ui.label(format!("• {name}"));
         }
@@ -311,13 +320,12 @@ fn close_tabs(ui: &mut Ui, ws: &Workspace, ids: &[Uuid], actions: &mut Vec<Actio
         }
     }
     ui.label(RichText::new(tr!("If you don't save, they will be lost.", "Se não salvar, elas serão perdidas.")).color(pal(ui).muted));
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        if primary_button(ui, tr!("Save", "Salvar"), 90.0).clicked() {
+    kit::footer(ui, |ui| {
+        if kit::primary(ui, tr!("Save", "Salvar")).clicked() {
             actions.push(Action::SaveAndClose(ids.to_vec()));
             *close = true;
         }
-        if ui.button(RichText::new(tr!("Don't save", "Não salvar")).color(pal(ui).red)).clicked() {
+        if kit::danger(ui, tr!("Don't save", "Não salvar")).clicked() {
             actions.push(Action::CloseWithoutSaving(ids.to_vec()));
             *close = true;
         }
@@ -335,10 +343,10 @@ fn save_as(ui: &mut Ui, ws: &Workspace, name: &mut String, parent: &mut Option<U
             }
         }
     }
-    ui.set_width(420.0);
-    title(ui, tr!("Save request", "Salvar request"), close);
+    kit::width(ui, Size::S);
+    kit::title(ui, tr!("Save request", "Salvar request"), close);
     let field = ui.add(
-        TextEdit::singleline(name).hint_text(hint(ui, tr!("Name", "Nome"))).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)),
+        kit::field(ui, name, tr!("Name", "Nome")),
     );
     super::widgets::named(&field, tr!("Name", "Nome"));
     let opening = std::mem::take(focus);
@@ -351,24 +359,25 @@ fn save_as(ui: &mut Ui, ws: &Workspace, name: &mut String, parent: &mut Option<U
     folders(&ws.items, 0, &mut list);
     egui::Frame::new().fill(pal(ui).field).corner_radius(6).inner_margin(6).show(ui, |ui| {
         ScrollArea::vertical().max_height(260.0).min_scrolled_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.selectable_value(parent, None, tr!("No folder", "Sem pasta"));
-            for (depth, f) in list {
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0 * depth as f32);
-                    let r = ui.selectable_value(parent, Some(f.id), &f.name);
-                    if opening && *parent == Some(f.id) {
-                        r.scroll_to_me(None);
-                    }
-                });
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let top = (0, None, tr!("No folder", "Sem pasta"), icon::TRAY);
+            for (depth, id, name, mark) in [top].into_iter().chain(list.iter().map(|(d, f)| (*d, Some(f.id), f.name.as_str(), icon::FOLDER))) {
+                let r = kit::row(ui, *parent == id, egui::Sense::click(), name);
+                kit::row_text(ui, r.rect, r.rect.left() + 4.0 + 14.0 * depth as f32, mark, pal(ui).muted, name);
+                if r.clicked() {
+                    *parent = id;
+                }
+                if opening && id.is_some() && *parent == id {
+                    r.scroll_to_me(None);
+                }
             }
         });
     });
-    ui.add_space(10.0);
     let ready = !name.trim().is_empty();
     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     let mut ok = false;
-    ui.horizontal(|ui| {
-        ok = ui.add_enabled_ui(ready, |ui| primary_button(ui, tr!("Save", "Salvar"), 90.0).clicked()).inner || (ready && enter);
+    kit::footer(ui, |ui| {
+        ok = ui.add_enabled_ui(ready, |ui| kit::primary(ui, tr!("Save", "Salvar")).clicked()).inner || (ready && enter);
         *close |= ui.button(tr!("Cancel", "Cancelar")).clicked();
     });
     *close |= ok;
@@ -377,8 +386,8 @@ fn save_as(ui: &mut Ui, ws: &Workspace, name: &mut String, parent: &mut Option<U
 
 fn generators(ui: &mut Ui, actions: &mut Vec<Action>, close: &mut bool) {
     let window = ui.ctx().content_rect().size();
-    ui.set_width((window.x * 0.7).clamp(760.0_f32.min(window.x - 80.0), 1100.0));
-    title(ui, tr!("Value generators", "Geradores de valores"), close);
+    kit::width(ui, Size::L);
+    kit::title(ui, tr!("Value generators", "Geradores de valores"), close);
     let p = pal(ui);
     for line in [
         tr!("They work in the URL, params, headers, auth and body. Each use generates a new value.", "Funcionam na URL, nos parâmetros, cabeçalhos, autenticação e corpo. Cada uso gera um valor novo."),
@@ -394,7 +403,7 @@ fn generators(ui: &mut Ui, actions: &mut Vec<Action>, close: &mut bool) {
         egui::Grid::new("geradores").num_columns(3).striped(true).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
             for g in GENERATORS {
                 let label = RichText::new(format!("${}{}", g.name, g.args())).monospace().color(p.known);
-                if ui.add(egui::Button::new(label).frame(false)).on_hover_text(tr!("Copy", "Copiar")).clicked() {
+                if ui.add(egui::Button::new(label).frame(false) /* guideline: código clicável */).on_hover_text(tr!("Copy", "Copiar")).clicked() {
                     ui.ctx().copy_text(format!("{{{{${}}}}}", g.name));
                     actions.push(Action::Toast(trf!("{{{{${}}}}} copied", "{{{{${}}}}} copiado", g.name)));
                 }
@@ -428,13 +437,13 @@ fn program() -> String {
 }
 
 fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mut bool) -> bool {
-    ui.set_width(520.0);
-    title(ui, tr!("Settings", "Configurações"), close);
+    kit::width(ui, Size::M);
+    kit::title(ui, tr!("Settings", "Configurações"), close);
     let before = s.clone();
     ui.horizontal(|ui| {
         // Nos dois idiomas, para quem abriu o app no idioma errado.
         ui.label(tr!("Language", "Idioma (Language)"));
-        egui::ComboBox::from_id_salt("idioma").selected_text(s.language.name()).width(180.0).show_ui(ui, |ui| {
+        kit::combo("idioma", s.language.name(), 180.0).show_ui(ui, |ui| {
             for l in Lang::ALL {
                 ui.selectable_value(&mut s.language, l, l.name());
             }
@@ -461,14 +470,11 @@ fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mu
     ui.horizontal(|ui| {
         ui.label("Proxy");
         ui.add(
-            TextEdit::singleline(&mut s.proxy)
-                .hint_text(hint(ui, tr!("empty = system proxy; e.g. http://localhost:8888", "vazio = proxy do sistema; ex.: http://localhost:8888")))
-                .desired_width(f32::INFINITY)
-                .margin(vec2(8.0, 5.0)),
+            kit::field(ui, &mut s.proxy, tr!("empty = system proxy; e.g. http://localhost:8888", "vazio = proxy do sistema; ex.: http://localhost:8888")),
         );
     });
     ui.separator();
-    ui.label(RichText::new(tr!("LLM access (MCP)", "Acesso de LLM (MCP)")).strong());
+    kit::section(ui, tr!("LLM access (MCP)", "Acesso de LLM (MCP)"));
     ui.checkbox(&mut s.mcp, tr!("Let an LLM read, create and send requests", "Deixar uma LLM ler, criar e enviar requests"));
     if s.mcp {
         ui.checkbox(&mut s.mcp_secrets, tr!("Show it secret values too", "Mostrar a ela também os valores secretos"));

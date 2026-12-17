@@ -1,5 +1,6 @@
 //! A chamada como sai para a rede, com os valores no lugar das variáveis.
 
+use super::kit;
 use super::highlight::{self, Colored, Syntax, format_json};
 use super::theme::mono;
 use super::widgets::pal;
@@ -68,8 +69,8 @@ impl Call {
     pub fn show(&self, ui: &mut Ui) {
         let p = pal(ui);
         let section = |ui: &mut Ui, text: &str| {
-            ui.add_space(8.0);
-            ui.label(RichText::new(text).strong());
+            ui.add_space(6.0);
+            kit::section(ui, text);
         };
         // Um texto só por bloco: linhas juntas, e dá para selecionar e copiar tudo.
         let pairs = |ui: &mut Ui, list: &[(String, String)], faded: &[(String, String)]| {

@@ -1,12 +1,12 @@
 //! Sincronização na interface: quando rodar, o que mostrar e como resolver conflitos.
 
-use super::dialogs::title;
-use super::widgets::{hint, named, pal, primary_button};
+use super::kit::{self, icon};
+use super::widgets::{named, pal};
 use super::{Action, App};
 use crate::model::Workspace;
 use crate::sync::merge::{self, Conflict, Side};
 use crate::sync::{self, Choices, Done, Failure, Snapshot, SyncConfig, git};
-use egui::{RichText, ScrollArea, TextEdit, Ui, vec2};
+use egui::{RichText, ScrollArea, Ui};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -150,13 +150,17 @@ pub fn button(ui: &mut Ui, ws: &Workspace, state: &State) -> bool {
         (_, Some(Failure::Conflicts(_))) => (tr!("Conflicts", "Conflitos"), p.red, tr!("The same thing changed on two computers", "A mesma coisa mudou em dois computadores").into()),
         (_, Some(Failure::Public)) => (tr!("Sync paused", "Sync pausado"), p.orange, tr!("The repository is public", "O repositório é público").into()),
         (_, Some(Failure::Error(e))) => (tr!("Sync failed", "Sync falhou"), p.orange, e.clone()),
-        (Some(c), None) => ("Sync ✔", p.green, last(c)),
+        (Some(c), None) => (tr!("Synced", "Sincronizado"), p.green, last(c)),
     };
-    let r = ui.button(RichText::new(text).color(color));
-    if !tip.is_empty() {
-        return r.on_hover_text(tip).clicked();
+    // Só um problema merece texto; o resto o ícone conta.
+    let quiet = ws.sync.is_none() || state.busy() || state.problem.is_none();
+    if quiet {
+        let mark = if ws.sync.is_some() && !state.busy() { icon::CLOUD_CHECK } else { icon::CLOUD_ARROW_UP };
+        let r = kit::icon_button_in(ui, mark, text, if ws.sync.is_none() { p.muted } else { color });
+        return if tip.is_empty() { r } else { r.on_hover_text(tip) }.clicked();
     }
-    r.clicked()
+    let r = kit::action_in(ui, icon::CLOUD_WARNING, text, color);
+    r.on_hover_text(tip).clicked()
 }
 
 fn last(c: &SyncConfig) -> String {
@@ -173,8 +177,8 @@ pub struct Form {
 }
 
 pub fn dialog(ui: &mut Ui, ws: &mut Workspace, state: &State, form: &mut Form, actions: &mut Vec<Action>, close: &mut bool) -> bool {
-    ui.set_width(620.0_f32.min(ui.ctx().content_rect().width() - 80.0));
-    title(ui, tr!("Sync through GitHub", "Sincronizar pelo GitHub"), close);
+    kit::width(ui, kit::Size::M);
+    kit::title(ui, tr!("Sync through GitHub", "Sincronizar pelo GitHub"), close);
     match &state.problem {
         Some(Failure::Conflicts(list)) if !state.busy() => {
             conflicts(ui, list, form, actions);
@@ -208,13 +212,13 @@ fn connect(ui: &mut Ui, ws: &mut Workspace, state: &State, form: &mut Form, acti
     }
     let r = ui.add_enabled(
         !state.busy(),
-        TextEdit::singleline(&mut form.url).hint_text(hint(ui, tr!("you/requester-data", "voce/requester-data"))).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)),
+        kit::field(ui, &mut form.url, tr!("you/requester-data", "voce/requester-data")),
     );
     named(&r, tr!("Repository", "Repositório"));
     ui.add_space(4.0);
     let about = tr!(
-        "Folders, requests, environments and scripts are sent. Passwords, tokens and secret variables stay on this computer: 🔒 marks them in the variable tables. Bodies and scripts go exactly as they are, so don't write secrets directly in them.",
-        "Vão pastas, requests, ambientes e scripts. Senhas, tokens e variáveis secretas ficam neste computador: o 🔒 as marca nas tabelas de variáveis. Corpos e scripts vão exatamente como estão, então não escreva segredos direto neles."
+        "Folders, requests, environments and scripts are sent. Passwords, tokens and secret variables stay on this computer: the lock marks them in the variable tables. Bodies and scripts go exactly as they are, so don't write secrets directly in them.",
+        "Vão pastas, requests, ambientes e scripts. Senhas, tokens e variáveis secretas ficam neste computador: o cadeado as marca nas tabelas de variáveis. Corpos e scripts vão exatamente como estão, então não escreva segredos direto neles."
     );
     ui.label(RichText::new(about).small().color(p.muted));
     problem(ui, state);
@@ -222,16 +226,15 @@ fn connect(ui: &mut Ui, ws: &mut Workspace, state: &State, form: &mut Form, acti
     if public {
         ui.label(RichText::new(tr!("This repository is public: anyone can read your requests. Make it private on GitHub and try again.", "Esse repositório é público: qualquer pessoa pode ler suas requests. Torne-o privado no GitHub e tente de novo.")).color(p.red));
     }
-    ui.add_space(8.0);
     let mut start = None;
     let mut gave_up = false;
-    ui.horizontal(|ui| {
+    kit::footer(ui, |ui| {
         let ready = !form.url.trim().is_empty() && !state.busy();
         let label = if state.busy() { tr!("Connecting…", "Conectando…") } else { tr!("Connect", "Conectar") };
-        if ui.add_enabled_ui(ready, |ui| primary_button(ui, label, 120.0).clicked()).inner {
+        if ui.add_enabled_ui(ready, |ui| kit::primary(ui, label).clicked()).inner {
             start = Some(false);
         }
-        if public && ui.button(RichText::new(tr!("Use it even though it is public", "Usar mesmo sendo público")).color(p.red)).clicked() {
+        if public && kit::danger(ui, tr!("Use it even though it is public", "Usar mesmo sendo público")).clicked() {
             start = Some(true);
         }
         if ws.sync.is_some() && !state.busy() && ui.button(tr!("Give up", "Desistir")).clicked() {
@@ -267,14 +270,13 @@ fn connected(ui: &mut Ui, ws: &mut Workspace, state: &State, actions: &mut Vec<A
         ui.label(tr!("Secret variables without a value on this computer:", "Variáveis secretas sem valor neste computador:"));
         ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
             for m in &missing {
-                ui.label(RichText::new(format!("🔒 {m}")).color(p.orange));
+                ui.label(RichText::new(format!("{} {m}", icon::LOCK_SIMPLE)).color(p.orange));
             }
         });
     }
-    ui.add_space(10.0);
     let mut disconnect = false;
-    ui.horizontal(|ui| {
-        if ui.add_enabled_ui(!state.busy(), |ui| primary_button(ui, tr!("Sync now", "Sincronizar agora"), 140.0).clicked()).inner {
+    kit::footer(ui, |ui| {
+        if ui.add_enabled_ui(!state.busy(), |ui| kit::primary(ui, tr!("Sync now", "Sincronizar agora")).clicked()).inner {
             actions.push(Action::SyncNow(Choices::new()));
         }
         let tip = tr!("Your data stays here and in the repository", "Seus dados continuam aqui e no repositório");
@@ -323,9 +325,8 @@ fn conflicts(ui: &mut Ui, list: &[Conflict], form: &mut Form, actions: &mut Vec<
             }
         }
     });
-    ui.add_space(8.0);
     let ready = list.iter().all(|c| form.choices.contains_key(&c.path));
-    if ui.add_enabled_ui(ready, |ui| primary_button(ui, tr!("Apply", "Aplicar"), 120.0).clicked()).inner {
+    if kit::footer(ui, |ui| ui.add_enabled_ui(ready, |ui| kit::primary(ui, tr!("Apply", "Aplicar")).clicked()).inner) {
         actions.push(Action::SyncNow(std::mem::take(&mut form.choices)));
     }
 }

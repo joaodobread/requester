@@ -38,7 +38,7 @@ fn english_by_default_and_switches_at_once() {
     let saved: Workspace = serde_json::from_slice(&std::fs::read(dir.join("workspace.json")).unwrap()).unwrap();
     assert_eq!(saved.settings.language, Lang::Pt);
     let h = open();
-    assert!(h.query_by_label("Importar arquivo").is_some());
+    assert!(h.query_by_label("Importar arquivo…").is_some());
     drop(h);
     std::fs::remove_dir_all(dir).unwrap();
 }

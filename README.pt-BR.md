@@ -201,7 +201,8 @@ Outros clientes usam o JSON do botão **Copiar JSON**, nas configurações. Func
 | Ctrl+Enter | enviar, conectar ou mandar mensagem |
 | Ctrl+S | salvar a request |
 | Ctrl+T / Ctrl+W | nova aba / fechar aba |
-| Ctrl+N | nova request na pasta atual |
+| Ctrl+P | buscar uma request, rodar um comando ou colar um cURL e enviar |
+| Ctrl+N | criar algo na pasta atual (Enter cria uma request HTTP) |
 | Ctrl+I | importar cURL |
 | Ctrl+E | ambientes |
 | Ctrl+F | buscar na resposta |
@@ -234,6 +235,8 @@ OAuth 2 e gRPC. Ao importar, o app avisa o que ficou de fora.
 | `src/engine.rs` | envio HTTP, SSE e WebSocket |
 | `src/curl.rs`, `src/interop/` | importação e exportação |
 | `src/ui/` | interface |
+
+As regras da interface estão em [`docs/ui.md`](docs/ui.md), e um teste confere se as telas as seguem.
 
 `cargo test` roda tudo, incluindo testes que operam a interface. Eles precisam de uma GPU ou driver Vulkan por software apenas ao gravar imagens com `REQUESTER_SHOTS=pasta`.
 

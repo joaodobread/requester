@@ -1,11 +1,14 @@
 //! Interface. Cada painel devolve `Action`s, aplicadas depois de desenhar o quadro.
 
 mod call;
+mod create;
 mod dialogs;
 mod docs;
 mod graphql;
 mod highlight;
+mod kit;
 pub mod llm;
+mod palette;
 mod request;
 mod response;
 mod select;
@@ -38,7 +41,8 @@ use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-use widgets::{icon_button, pal, primary_button, split_button};
+use kit::{icon, icon_button};
+use widgets::{pal, split_button};
 
 const SAVE_DELAY: Duration = Duration::from_millis(700);
 
@@ -64,7 +68,18 @@ pub(crate) enum Action {
     /// Coloca uma aba nova na árvore. Com `close`, fecha a aba e segue para as outras.
     SaveAs { id: Uuid, name: String, parent: Option<Uuid>, close: Option<Vec<Uuid>> },
     Discard(Uuid),
-    NewFolder(Option<Uuid>),
+    /// Com nome, já sai pronta; sem, abre para digitar.
+    NewFolder(Option<Uuid>, Option<String>),
+    /// Abre o modal “Novo”, para criar dentro da pasta.
+    AskNew(Option<Uuid>),
+    Palette,
+    Create(Option<Uuid>, Box<Request>),
+    /// Aba nova, ainda fora da árvore.
+    OpenDraft { request: Box<Request>, warnings: Vec<String>, send: bool },
+    NewEnvironment,
+    SetEnvironment(Option<Uuid>),
+    ToggleTheme,
+    ToggleSplit,
     Open(Uuid),
     /// Pergunta antes se houver algo não salvo.
     Close(Vec<Uuid>),
@@ -263,7 +278,8 @@ impl App {
         let center = egui::Frame::new().fill(p.bg);
         egui::CentralPanel::default().frame(center).show(ctx, |ui| self.center(ui, &mut actions));
 
-        if dialogs::show(ctx, &mut self.dialog, &mut self.ws, &self.sync, self.run.as_ref(), &mut actions) {
+        let now = palette::Now { sending: self.ws.active_tab.and_then(|id| self.responses.get(&id)).is_some_and(ResponseState::busy), folder: self.current_folder() };
+        if dialogs::show(ctx, &mut self.dialog, &mut self.ws, &self.sync, self.run.as_ref(), &now, &mut actions) {
             self.touch();
         }
         self.show_toasts(ctx);
@@ -355,8 +371,11 @@ impl App {
             return;
         }
         let hit = |key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key)));
+        if hit(Key::P) {
+            actions.push(Action::Palette);
+        }
         if hit(Key::N) {
-            actions.push(Action::New(self.current_folder(), NewKind::Http));
+            actions.push(Action::AskNew(self.current_folder()));
         }
         if hit(Key::T) {
             actions.push(Action::NewTab);
@@ -388,8 +407,8 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = pal(ui);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Requester").size(16.0).strong().color(p.accent));
-            ui.add_space(8.0);
+            kit::logo(ui, 26.0);
+            ui.add_space(4.0);
             ui.menu_button(tr!("Import", "Importar"), |ui| {
                 if ui.button(tr!("File…", "Arquivo…")).on_hover_text(tr!("Swagger/OpenAPI, Postman v2.x, Insomnia v4/v5 or Requester", "Swagger/OpenAPI, Postman v2.x, Insomnia v4/v5 ou Requester")).clicked() {
                     actions.push(Action::ImportFile);
@@ -419,35 +438,51 @@ impl App {
                 ui.label(RichText::new(tr!("The files include saved tokens and passwords.", "Os arquivos incluem tokens e senhas salvos.")).small().color(p.muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, "⚙", tr!("Settings", "Configurações")).clicked() {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icon_button(ui, icon::GEAR, tr!("Settings", "Configurações")).clicked() {
                     actions.push(Action::Settings);
                 }
-                let dark = self.ws.settings.dark;
-                if icon_button(ui, if dark { "☀" } else { "🌙" }, if dark { tr!("Light theme", "Tema claro") } else { tr!("Dark theme", "Tema escuro") }).clicked()
-                {
-                    self.ws.settings.dark = !dark;
-                    self.touch();
+                let (mark, tip) = if self.ws.settings.dark { (icon::SUN, tr!("Light theme", "Tema claro")) } else { (icon::MOON, tr!("Dark theme", "Tema escuro")) };
+                if icon_button(ui, mark, tip).clicked() {
+                    actions.push(Action::ToggleTheme);
                 }
                 if sync::button(ui, &self.ws, &self.sync) {
                     actions.push(Action::AskSync);
                 }
-                if ui.button(tr!("Docs", "Docs")).on_hover_text(tr!("Documentation made from the requests and their responses", "Documentação feita a partir das requests e das respostas")).clicked() {
+                if icon_button(ui, icon::BOOK_OPEN, tr!("Documentation", "Documentação")).on_hover_text(tr!("Made from the requests and their responses", "Feita a partir das requests e das respostas")).clicked() {
                     actions.push(Action::OpenDocs(None));
                 }
-                if ui.button(tr!("$ Generators", "$ Geradores")).on_hover_text(tr!("Dynamic values, such as $uuid and $futureDate", "Valores dinâmicos, como $uuid e $futureDate")).clicked() {
+                if icon_button(ui, icon::MAGIC_WAND, tr!("Value generators", "Geradores de valores")).on_hover_text(tr!("Dynamic values, such as $uuid and $futureDate", "Valores dinâmicos, como $uuid e $futureDate")).clicked() {
                     actions.push(Action::Variables);
                 }
-                if ui.button(tr!("Environments", "Ambientes")).on_hover_text(trf!("Edit variables ({})", "Editar variáveis ({})", keys!("E"))).clicked() {
+                ui.add_space(6.0);
+                if icon_button(ui, icon::BRACKETS_CURLY, tr!("Environments and variables", "Ambientes e variáveis")).on_hover_text(keys!("E")).clicked() {
                     actions.push(Action::Environments);
                 }
                 let current = self.ws.active_environment().map_or(tr!("No environment", "Sem ambiente").to_owned(), |e| e.name.clone());
                 let before = self.ws.active_env;
-                egui::ComboBox::from_id_salt("ambiente").selected_text(current).width(170.0).show_ui(ui, |ui| {
+                kit::combo("ambiente", current, 150.0).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.ws.active_env, None, tr!("No environment", "Sem ambiente"));
                     for e in &self.ws.environments {
                         ui.selectable_value(&mut self.ws.active_env, Some(e.id), &e.name);
                     }
                 });
+                ui.add_space(8.0);
+                // O resto da barra é a porta de entrada da busca.
+                let left = ui.available_width();
+                let size = vec2((left - 8.0).clamp(60.0, 460.0), kit::CONTROL);
+                ui.add_space((left - size.x) / 2.0);
+                let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+                let text = tr!("Search or run a command", "Buscar ou rodar um comando");
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+                let border = if r.hovered() || r.has_focus() { p.muted } else { p.border };
+                ui.painter().rect(rect, 6.0, p.field, egui::Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+                let keys = ui.painter().text(rect.right_center() - vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, keys!("P"), egui::FontId::proportional(12.0), p.muted);
+                ui.painter().text(rect.left_center() + vec2(15.0, 0.0), egui::Align2::CENTER_CENTER, icon::MAGNIFYING_GLASS, egui::FontId::proportional(14.0), p.muted);
+                kit::cut_text(ui, rect.left_center() + vec2(28.0, 0.0), keys.left() - 8.0, text, 14.0, p.muted);
+                if r.clicked() {
+                    actions.push(Action::Palette);
+                }
                 if before != self.ws.active_env {
                     self.touch();
                 }
@@ -597,17 +632,18 @@ impl App {
                         let tab = egui::Frame::new()
                             .fill(fill)
                             .corner_radius(egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 })
-                            .inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 4 })
+                            .inner_margin(egui::Margin { left: 10, right: 4, top: 2, bottom: 2 })
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(RichText::new(tag).small().strong().color(sidebar::tag_color(r, p)));
+                                    kit::tag(ui, &tag, sidebar::tag_color(r, p));
                                     let name: String = r.name.chars().take(28).collect();
                                     ui.label(RichText::new(name).color(if active { p.text } else { p.muted }));
                                     if self.ws.unsaved(id) {
-                                        ui.label(RichText::new("•").size(20.0).color(p.accent));
+                                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                                        ui.painter().circle_filled(dot.center(), 3.0, p.accent);
                                     }
-                                    if icon_button(ui, "✖", &trf!("Close tab ({})", "Fechar aba ({})", keys!("W"))).clicked() {
+                                    if icon_button(ui, icon::X, &trf!("Close tab ({})", "Fechar aba ({})", keys!("W"))).clicked() {
                                         actions.push(Action::Close(vec![id]));
                                     }
                                 });
@@ -629,14 +665,13 @@ impl App {
                         }
                     }
                 });
-                if icon_button(ui, "➕", &trf!("New tab ({})", "Nova aba ({})", keys!("T"))).clicked() {
+                if icon_button(ui, icon::PLUS, &trf!("New tab ({})", "Nova aba ({})", keys!("T"))).clicked() {
                     actions.push(Action::NewTab);
                 }
                 let side = self.ws.settings.side_by_side;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if split_button(ui, side).clicked() {
-                        self.ws.settings.side_by_side = !side;
-                        self.touch();
+                        actions.push(Action::ToggleSplit);
                     }
                 });
             });
@@ -645,20 +680,22 @@ impl App {
     }
 
     fn empty(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.28);
-            ui.label(RichText::new(tr!("No open request", "Nenhuma request aberta")).heading());
-            ui.label(RichText::new(tr!("Create one, paste a cURL command or drop a Swagger, Postman or Insomnia file here.", "Crie uma, cole um comando cURL ou arraste um arquivo do Swagger, Postman ou Insomnia para cá.")).color(pal(ui).muted));
-            ui.add_space(12.0);
-            if primary_button(ui, tr!("New request", "Nova request"), 200.0).clicked() {
-                actions.push(Action::NewTab);
-            }
-            if ui.add(egui::Button::new(tr!("Paste cURL", "Colar cURL")).min_size(vec2(200.0, 30.0))).clicked() {
-                actions.push(Action::ImportCurl);
-            }
-            if ui.add(egui::Button::new(tr!("Import file", "Importar arquivo")).min_size(vec2(200.0, 30.0))).clicked() {
-                actions.push(Action::ImportFile);
-            }
+        let text = tr!("Create one, paste a cURL command or drop a Swagger, Postman or Insomnia file here.", "Crie uma, cole um comando cURL ou arraste um arquivo do Swagger, Postman ou Insomnia para cá.");
+        kit::empty_with(ui, icon::PAPER_PLANE_RIGHT, tr!("No open request", "Nenhuma request aberta"), text, 130.0, |ui| {
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(vec2(220.0, 0.0), Layout::top_down_justified(Align::Center), |ui| {
+                if kit::primary(ui, tr!("New request", "Nova request")).clicked() {
+                    actions.push(Action::NewTab);
+                }
+                if ui.button(tr!("Paste cURL…", "Colar cURL…")).clicked() {
+                    actions.push(Action::ImportCurl);
+                }
+                if ui.button(tr!("Import file…", "Importar arquivo…")).clicked() {
+                    actions.push(Action::ImportFile);
+                }
+                ui.add_space(4.0);
+                kit::help(ui, &trf!("{} searches everything", "{} busca tudo", keys!("P")));
+            });
         });
     }
 
@@ -677,12 +714,16 @@ impl App {
             .show(ctx, |ui| {
                 for (i, t) in self.toasts.iter().enumerate() {
                     egui::Frame::popup(ui.style())
-                        .stroke(egui::Stroke::new(1.0_f32, if t.error { p.red } else { p.green }))
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
                         .show(ui, |ui| {
                             ui.set_max_width(420.0);
-                            if ui.add(egui::Label::new(&t.text).wrap().sense(egui::Sense::click())).clicked() {
-                                close = Some(i);
-                            }
+                            ui.horizontal_top(|ui| {
+                                let (mark, color) = if t.error { (icon::WARNING_CIRCLE, p.red) } else { (icon::CHECK_CIRCLE, p.green) };
+                                ui.label(RichText::new(mark).size(kit::ICON).color(color));
+                                if ui.add(egui::Label::new(&t.text).wrap().sense(egui::Sense::click())).clicked() {
+                                    close = Some(i);
+                                }
+                            });
                         });
                 }
             });
@@ -773,9 +814,44 @@ impl App {
                 }
                 self.insert_request(parent, r);
             }
-            Action::NewFolder(parent) => {
-                let folder = Folder::default();
-                self.sidebar.start_rename(folder.id, &folder.name);
+            Action::AskNew(parent) => self.dialog = Dialog::New { parent, focus: true },
+            Action::Palette => self.dialog = Dialog::Palette(Default::default()),
+            Action::Create(parent, request) => self.insert_request(parent, *request),
+            Action::OpenDraft { request, warnings, send } => {
+                let id = request.id;
+                self.open_unsaved(*request);
+                for w in warnings {
+                    self.toast(w, true);
+                }
+                if send {
+                    self.send(ctx, id);
+                }
+            }
+            Action::NewEnvironment => {
+                let e = Environment::default();
+                self.dialog = Dialog::Environments(Some(e.id));
+                self.ws.active_env.get_or_insert(e.id);
+                self.ws.environments.push(e);
+                self.touch();
+            }
+            Action::SetEnvironment(id) => {
+                self.ws.active_env = id;
+                self.touch();
+            }
+            Action::ToggleTheme => {
+                self.ws.settings.dark = !self.ws.settings.dark;
+                self.touch();
+            }
+            Action::ToggleSplit => {
+                self.ws.settings.side_by_side = !self.ws.settings.side_by_side;
+                self.touch();
+            }
+            Action::NewFolder(parent, name) => {
+                let mut folder = Folder::default();
+                match name {
+                    Some(name) => folder.name = name,
+                    None => self.sidebar.start_rename(folder.id, &folder.name),
+                }
                 self.ws.insert(parent, Node::Folder(folder));
                 self.touch();
             }

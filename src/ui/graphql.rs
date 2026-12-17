@@ -1,7 +1,8 @@
 //! Explorador e editor de GraphQL, dentro do corpo da request.
 
+use super::kit::{self, icon, icon_button};
 use super::highlight::Syntax;
-use super::widgets::{Assist, VarEdit, hint, icon_button, named, pal, primary_button};
+use super::widgets::{Assist, VarEdit, named, pal};
 use super::{Action, theme};
 use crate::graphql::edit::{self, Edit, Step};
 use crate::graphql::query::{self, Doc, OpKind, Problem, What};
@@ -11,7 +12,7 @@ use crate::model::{Body, Request};
 use crate::vars::Scope;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
-use egui::{Id, Label, RichText, Sense, TextEdit, Ui, vec2};
+use egui::{Id, Label, RichText, Sense, Ui, vec2};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -129,7 +130,7 @@ impl State {
 pub fn toolbar(ui: &mut Ui, b: &mut Body, state: &mut State) -> bool {
     let mut changed = false;
     let tip = tr!("Browse what the server offers and build the query with clicks", "Ver o que o servidor oferece e montar a query com cliques");
-    if ui.selectable_label(state.open, tr!("Explorer", "Explorador")).on_hover_text(tip).clicked() {
+    if kit::toggle(ui, state.open, tr!("Explorer", "Explorador")).on_hover_text(tip).clicked() {
         state.open = !state.open;
     }
     if ui.button(tr!("Format", "Formatar")).clicked() {
@@ -141,9 +142,9 @@ pub fn toolbar(ui: &mut Ui, b: &mut Body, state: &mut State) -> bool {
     let names: Vec<&str> = doc.operations().filter_map(|(_, d)| d.name.as_ref()).map(|n| n.text.as_str()).collect();
     if doc.operations().count() > 1 && !names.is_empty() {
         let current = doc.operation_name(&b.graphql_operation).unwrap_or_default();
-        let combo = egui::ComboBox::from_id_salt("operacao").selected_text(&current).width(130.0).show_ui(ui, |ui| {
+        let combo = kit::combo("operacao", &current, 130.0).show_ui(ui, |ui| {
             for n in names {
-                if ui.selectable_label(n == current, n).clicked() && n != b.graphql_operation {
+                if kit::choice(ui, n == current, n).clicked() && n != b.graphql_operation {
                     b.graphql_operation = n.to_owned();
                     changed = true;
                 }
@@ -255,7 +256,7 @@ fn explorer(ui: &mut Ui, request: Uuid, view: &mut View, entry: Option<&Entry>, 
                 ui.spinner();
                 ui.label(tr!("Loading the schema…", "Carregando o schema…"));
             });
-        } else if primary_button(ui, tr!("Load schema", "Carregar schema"), 150.0).clicked() {
+        } else if kit::primary(ui, tr!("Load schema", "Carregar schema")).clicked() {
             actions.push(Action::LoadSchema(request));
         }
         match error {
@@ -267,12 +268,11 @@ fn explorer(ui: &mut Ui, request: Uuid, view: &mut View, entry: Option<&Entry>, 
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let width = ui.available_width() - 34.0;
-        let search = ui.add(TextEdit::singleline(&mut view.search).hint_text(hint(ui, tr!("Search", "Buscar"))).desired_width(width - 16.0).margin(vec2(8.0, 5.0)));
-        named(&search, tr!("Search the schema", "Buscar no schema"));
+        let width = ui.available_width() - kit::CONTROL - 4.0;
+        kit::search(ui, &mut view.search, tr!("Search", "Buscar"), tr!("Search the schema", "Buscar no schema"), width);
         if loading {
             ui.spinner();
-        } else if icon_button(ui, "⟳", tr!("Load the schema again", "Carregar o schema de novo")).clicked() {
+        } else if icon_button(ui, icon::ARROWS_CLOCKWISE, tr!("Load the schema again", "Carregar o schema de novo")).clicked() {
             actions.push(Action::LoadSchema(request));
         }
     });
@@ -283,15 +283,16 @@ fn explorer(ui: &mut Ui, request: Uuid, view: &mut View, entry: Option<&Entry>, 
         view.page = Page::Root(OpKind::Query);
     }
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.x = 0.0;
         let pages = OpKind::ROOTS.into_iter().filter(|k| k.root(schema).is_some()).map(|k| (Page::Root(k), k.title()));
         for (page, title) in pages.chain([(Page::Types, tr!("Types", "Tipos"))]) {
-            if ui.selectable_label(view.page == page, title).clicked() {
+            if kit::tab(ui, view.page == page, title, "").clicked() {
                 view.page = page;
                 view.trail.clear();
             }
         }
     });
+    kit::line(ui);
     match view.page {
         Page::Root(kind) => tree(ui, view, schema, kind, doc?, b),
         Page::Types => {
@@ -481,9 +482,8 @@ fn arrow(ui: &mut Ui, open: bool, path: &[Step]) -> egui::Response {
     let label = if open { trf!("Close {name}", "Recolher {name}") } else { trf!("Open {name}", "Abrir {name}") };
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
     let color = if r.hovered() { pal(ui).text } else { pal(ui).muted };
-    let c = rect.center();
-    let points = if open { [(-4.0, -2.0), (4.0, -2.0), (0.0, 3.0)] } else { [(-2.0, -4.0), (3.0, 0.0), (-2.0, 4.0)] };
-    ui.painter().add(egui::Shape::convex_polygon(points.map(|(x, y)| c + vec2(x, y)).to_vec(), color, egui::Stroke::NONE));
+    let mark = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, mark, egui::FontId::proportional(12.0), color);
     r
 }
 
@@ -562,7 +562,7 @@ fn types(ui: &mut Ui, view: &mut View, schema: &Schema) {
     let mut go = None;
     let mut back = false;
     ui.horizontal(|ui| {
-        back = icon_button(ui, "⬅", tr!("Back", "Voltar")).clicked();
+        back = icon_button(ui, icon::ARROW_LEFT, tr!("Back", "Voltar")).clicked();
         ui.label(RichText::new(&t.name).font(theme::mono(14.0)).strong());
         ui.label(RichText::new(t.kind.label()).small().color(p.muted));
     });

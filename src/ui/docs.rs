@@ -1,13 +1,13 @@
 //! Janela da documentação. A lista só desenha as linhas visíveis e o lado direito, só a
 //! rota escolhida: o tamanho da API não pesa.
 
-use super::dialogs::title;
+use super::kit::{self, icon, icon_button};
 use super::highlight::{Colored, Syntax};
-use super::widgets::{icon_button, named, pal};
-use super::{Action, theme::mono};
+use super::widgets::pal;
+use super::{Action, sidebar};
 use crate::docs::{self, Content, Docs};
 use crate::model::Workspace;
-use egui::{Label, RichText, ScrollArea, TextEdit, Ui, vec2};
+use egui::{Label, RichText, ScrollArea, Ui, vec2};
 use uuid::Uuid;
 
 pub struct View {
@@ -60,11 +60,10 @@ pub fn dialog(ui: &mut Ui, view: &mut View, actions: &mut Vec<Action>, close: &m
     let p = pal(ui);
     let screen = ui.ctx().content_rect().size();
     let height = (screen.y - 190.0).clamp(240.0, 900.0);
-    ui.set_width(1100.0_f32.min(screen.x - 80.0));
-    title(ui, &trf!("Documentation of “{}”", "Documentação de “{}”", view.docs.title), close);
+    kit::width(ui, kit::Size::L);
+    kit::title(ui, &trf!("Documentation of “{}”", "Documentação de “{}”", view.docs.title), close);
     ui.horizontal(|ui| {
-        let r = ui.add(TextEdit::singleline(&mut view.filter).hint_text(tr!("Filter by name or path", "Filtrar por nome ou caminho")).desired_width(280.0).margin(vec2(8.0, 6.0)));
-        named(&r, tr!("Filter routes", "Filtrar rotas"));
+        kit::search(ui, &mut view.filter, tr!("Filter by name or path", "Filtrar por nome ou caminho"), tr!("Filter routes", "Filtrar rotas"), 300.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button(tr!("Export OpenAPI…", "Exportar OpenAPI…")).clicked() {
                 actions.push(Action::ExportDocs { html: false });
@@ -108,24 +107,24 @@ pub fn dialog(ui: &mut Ui, view: &mut View, actions: &mut Vec<Action>, close: &m
         let width = (ui.available_width() * 0.36).min(400.0);
         ui.allocate_ui_with_layout(vec2(width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(width);
-            ScrollArea::vertical().id_salt("rotas").max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_rows(ui, 26.0, lines.len(), |ui, range| {
+            ScrollArea::vertical().id_salt("rotas").max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_rows(ui, kit::CONTROL, lines.len(), |ui, range| {
                 for line in &lines[range] {
                     match line {
                         Line::Group(name) => {
                             let label = Label::new(RichText::new(*name).strong().color(p.muted)).truncate();
                             let row = egui::Layout::left_to_right(egui::Align::Center);
-                            ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), row, |ui| {
-                                ui.set_min_height(26.0);
+                            ui.allocate_ui_with_layout(vec2(ui.available_width(), kit::CONTROL), row, |ui| {
+                                ui.set_min_height(kit::CONTROL);
                                 ui.add(label);
                             });
                         }
                         Line::Route(i) => {
                             let r = &view.docs.routes[*i];
-                            let mut job = egui::text::LayoutJob::default();
-                            job.append(&format!("{:<7}", r.method), 0.0, egui::TextFormat::simple(mono(11.0), p.method(&r.method)));
-                            job.append(&r.name, 0.0, egui::TextFormat::simple(egui::TextStyle::Button.resolve(ui.style()), p.text));
-                            let button = egui::Button::selectable(*i == chosen, job).truncate().min_size(vec2(ui.available_width(), 26.0));
-                            if ui.add(button).on_hover_text(&r.path).clicked() {
+                            let row = kit::row(ui, *i == chosen, egui::Sense::click(), &r.name);
+                            let at = row.rect.left_center() + vec2(8.0, 0.0);
+                            ui.painter().text(at, egui::Align2::LEFT_CENTER, sidebar::short(&r.method), kit::tag_font(), p.method(&r.method));
+                            kit::cut_text(ui, at + vec2(40.0, 0.0), row.rect.right() - 8.0, &r.name, 14.0, p.text);
+                            if row.on_hover_text(&r.path).clicked() {
                                 chosen = *i;
                             }
                         }
@@ -162,7 +161,7 @@ fn show(ui: &mut Ui, docs: &Docs, r: &docs::Route, page: &Page, actions: &mut Ve
     };
     let mono_text = |text: &str, color| Label::new(RichText::new(text).monospace().color(color)).wrap();
     ui.horizontal(|ui| {
-        ui.heading(&r.name);
+        ui.label(RichText::new(&r.name).text_style(egui::TextStyle::Heading));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button(tr!("Open request", "Abrir request")).clicked() {
                 actions.push(Action::Open(r.id));
@@ -210,7 +209,7 @@ fn show(ui: &mut Ui, docs: &Docs, r: &docs::Route, page: &Page, actions: &mut Ve
             ui.label(RichText::new(format!("{} {}", a.status, docs::reason(a.status))).strong().color(p.status(a.status)));
             ui.label(RichText::new(&a.content.kind).small().color(p.muted));
             if a.saved {
-                if icon_button(ui, "✖", &trf!("Remove example {}", "Remover exemplo {}", a.status)).clicked() {
+                if icon_button(ui, icon::X, &trf!("Remove example {}", "Remover exemplo {}", a.status)).clicked() {
                     actions.push(Action::RemoveExample(r.id, a.status.to_string()));
                 }
             } else {

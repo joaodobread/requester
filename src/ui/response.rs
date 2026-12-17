@@ -1,15 +1,16 @@
+use super::kit::{self, icon, icon_button};
 use super::Action;
 use super::call::Call;
 use super::highlight::{self, Syntax, format_json};
 use super::select::{self, Line, Selection};
 use super::theme::{mono, palette};
-use super::widgets::{VarEdit, hint, named, icon_button, pal, primary_button};
+use super::widgets::{VarEdit, pal};
 use crate::answers::Answer;
 use crate::engine::{Direction, Event, Head, Job, WsCommand, decode};
 use crate::model::{HistoryEntry, Protocol, Request};
 use crate::script::{Level, Log, Outcome, Phase, ResponseData, ScriptJob, Session, Status, Test};
 use crate::vars::{Problems, Scope};
-use egui::{Id, RichText, ScrollArea, TextEdit, Ui, vec2};
+use egui::{Id, RichText, ScrollArea, Ui, vec2};
 use uuid::Uuid;
 use std::ops::Range;
 use std::sync::mpsc::TryRecvError;
@@ -112,7 +113,8 @@ pub fn idle(ui: &mut Ui, protocol: Protocol) {
         Protocol::Http => trf!("The response shows up here. {} sends.", "A resposta aparece aqui. {} envia.", keys!("Enter")),
         Protocol::WebSocket => trf!("Messages show up here. {} connects.", "As mensagens aparecem aqui. {} conecta.", keys!("Enter")),
     };
-    ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(pal(ui).muted)));
+    let mark = if protocol == Protocol::WebSocket { icon::PLUGS_CONNECTED } else { icon::PAPER_PLANE_RIGHT };
+    kit::empty(ui, mark, "", &text);
 }
 
 impl ResponseState {
@@ -414,7 +416,7 @@ impl ResponseState {
         }
         self.summary(ui, actions);
         if let Some(w) = &self.warning {
-            ui.label(RichText::new(trf!("Warning: {w}", "Aviso: {w}")).small().color(pal(ui).orange));
+            kit::note(ui, kit::Tone::Warning, w);
         }
         if let Some(e) = &self.error {
             show_error(ui, e);
@@ -443,7 +445,7 @@ impl ResponseState {
             ui.centered_and_justified(|ui| ui.spinner());
             return false;
         };
-        ui.separator();
+        kit::line(ui);
         match self.tab {
             Tab::Headers => {
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -534,18 +536,20 @@ impl ResponseState {
                     ui.label(RichText::new(tr!("Cut at 200 MB", "Cortada em 200 MB")).color(p.orange));
                 }
                 ui.add_space(8.0);
-                ui.selectable_value(&mut self.tab, Tab::Body, tr!("Response", "Resposta"));
-                ui.selectable_value(&mut self.tab, Tab::Headers, trf!("Headers ({})", "Cabeçalhos ({})", h.headers.len()));
-                ui.selectable_value(&mut self.tab, Tab::Sent, tr!("Sent", "Enviado")).on_hover_text(tr!("What went out, with the variables resolved", "O que saiu, com as variáveis resolvidas"));
+                ui.spacing_mut().item_spacing.x = 0.0;
+                kit::tab_value(ui, &mut self.tab, Tab::Body, tr!("Response", "Resposta"), "");
+                kit::tab_value(ui, &mut self.tab, Tab::Headers, tr!("Headers", "Cabeçalhos"), &kit::count(h.headers.len()));
+                kit::tab_value(ui, &mut self.tab, Tab::Sent, tr!("Sent", "Enviado"), "").on_hover_text(tr!("What went out, with the variables resolved", "O que saiu, com as variáveis resolvidas"));
                 if !self.tests.is_empty() {
                     let total = self.tests.iter().filter(|t| t.status != Status::Skipped).count();
                     let passed = self.tests.iter().filter(|t| t.status == Status::Passed).count();
                     let color = if passed == total { p.green } else { p.red };
-                    let label = trf!("Tests ({passed}/{total})", "Testes ({passed}/{total})");
-                    ui.selectable_value(&mut self.tab, Tab::Tests, RichText::new(label).color(color));
+                    if kit::tab_in(ui, self.tab == Tab::Tests, tr!("Tests", "Testes"), &format!("{passed}/{total}"), color).clicked() {
+                        self.tab = Tab::Tests;
+                    }
                 }
                 if !self.logs.is_empty() {
-                    ui.selectable_value(&mut self.tab, Tab::Console, format!("Console ({})", self.logs.len()));
+                    kit::tab_value(ui, &mut self.tab, Tab::Console, "Console", &kit::count(self.logs.len()));
                 }
             } else if self.script.is_some() {
                 let time = duration(self.started.elapsed());
@@ -556,11 +560,12 @@ impl ResponseState {
                 ui.label(RichText::new(tr!("Not sent", "Não enviada")).strong().color(p.red));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if self.head.is_none() {
                     return;
                 }
                 if self.tab == Tab::Console {
-                    if ui.button(tr!("Copy", "Copiar")).clicked() {
+                    if icon_button(ui, icon::COPY, tr!("Copy", "Copiar")).clicked() {
                         let text: Vec<_> = self.logs.iter().map(|(_, l)| l.text.as_str()).collect();
                         ui.ctx().copy_text(text.join("\n"));
                         actions.push(Action::Toast(tr!("Console copied", "Console copiado").into()));
@@ -569,7 +574,7 @@ impl ResponseState {
                 }
                 if self.tab == Tab::Sent {
                     if let Some(call) = &self.call
-                        && ui.button(tr!("Copy as cURL", "Copiar como cURL")).clicked()
+                        && icon_button(ui, icon::TERMINAL_WINDOW, tr!("Copy as cURL", "Copiar como cURL")).clicked()
                     {
                         ui.ctx().copy_text(call.curl.clone());
                         actions.push(Action::Toast(tr!("cURL copied", "cURL copiado").into()));
@@ -579,21 +584,21 @@ impl ResponseState {
                 if self.tab != Tab::Body || self.body.is_empty() {
                     return;
                 }
-                if ui.button(tr!("Save…", "Salvar…")).clicked() {
+                if icon_button(ui, icon::DOWNLOAD_SIMPLE, tr!("Save to a file", "Salvar em um arquivo")).clicked() {
                     actions.push(Action::SaveBody(self.request.id));
                 }
                 if self.job.is_none()
                     && self.request.protocol == Protocol::Http
-                    && ui.button(tr!("Keep as example", "Guardar como exemplo")).on_hover_text(tr!("Goes into the documentation, without tokens and passwords", "Vai para a documentação, sem tokens nem senhas")).clicked()
+                    && icon_button(ui, icon::BOOKMARK_SIMPLE, tr!("Keep as example in the documentation, without tokens and passwords", "Guardar como exemplo na documentação, sem tokens nem senhas")).clicked()
                 {
                     actions.push(Action::KeepExamples(vec![self.request.id]));
                 }
                 if let Some(v) = self.view.as_ref().filter(|v| !v.binary) {
-                    if ui.button(tr!("Copy", "Copiar")).clicked() {
+                    if icon_button(ui, icon::COPY, tr!("Copy", "Copiar")).clicked() {
                         ui.ctx().copy_text(v.text.clone());
                         actions.push(Action::Toast(tr!("Response copied", "Resposta copiada").into()));
                     }
-                    if v.can_format && ui.selectable_label(self.raw, tr!("Raw", "Bruto")).clicked() {
+                    if v.can_format && kit::toggle(ui, self.raw, tr!("Raw", "Bruto")).clicked() {
                         self.raw = !self.raw;
                         self.selected = None;
                         self.view = None;
@@ -635,9 +640,8 @@ impl ResponseState {
         let mut research = false;
         let s = &mut self.search;
         ui.horizontal(|ui| {
-            let field = TextEdit::singleline(&mut s.text).id(search_id).hint_text(hint(ui, &trf!("Find ({})", "Buscar ({})", keys!("F")))).desired_width(220.0).margin(vec2(8.0, 4.0));
-            let r = ui.add(field);
-            named(&r, tr!("Find in response", "Buscar na resposta"));
+            let field = kit::field(ui, &mut s.text, &trf!("Find ({})", "Buscar ({})", keys!("F"))).id(search_id);
+            let r = kit::search_with(ui, field, tr!("Find in response", "Buscar na resposta"), 260.0);
             research = r.changed();
             let mut step = 0isize;
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -646,10 +650,10 @@ impl ResponseState {
             }
             if !s.hits.is_empty() {
                 ui.label(RichText::new(trf!("{} of {}", "{} de {}", s.current + 1, s.hits.len())).color(p.muted));
-                if icon_button(ui, "⏶", tr!("Previous", "Anterior")).clicked() {
+                if icon_button(ui, icon::CARET_UP, tr!("Previous", "Anterior")).clicked() {
                     step = -1;
                 }
-                if icon_button(ui, "⏷", tr!("Next", "Próximo")).clicked() {
+                if icon_button(ui, icon::CARET_DOWN, tr!("Next", "Próximo")).clicked() {
                     step = 1;
                 }
                 if step != 0 {
@@ -754,7 +758,7 @@ impl ResponseState {
             }
         });
         if let Some(w) = &self.warning {
-            ui.label(RichText::new(trf!("Warning: {w}", "Aviso: {w}")).small().color(p.orange));
+            kit::note(ui, kit::Tone::Warning, w);
         }
         if let Some(e) = &self.error {
             show_error(ui, e);
@@ -767,13 +771,13 @@ impl ResponseState {
         if open {
             egui::TopBottomPanel::bottom("mensagem").show_separator_line(false).frame(egui::Frame::new()).show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let width = ui.available_width() - 130.0;
+                    let width = ui.available_width() - 120.0;
                     changed |= VarEdit::code(&mut req.ws_message, scope, Id::new(("ws", req.id)), Syntax::Json, 2)
                         .label(tr!("Message", "Mensagem"))
                         .width(width)
                         .show(ui)
                         .changed();
-                    if primary_button(ui, tr!("Send", "Enviar"), 100.0).on_hover_text(keys!("Enter")).clicked() {
+                    if kit::primary(ui, tr!("Send", "Enviar")).on_hover_text(keys!("Enter")).clicked() {
                         self.send_message(&req.ws_message, scope);
                     }
                 });
@@ -784,8 +788,8 @@ impl ResponseState {
                 ui.horizontal_top(|ui| {
                     ui.label(RichText::new(m.at.format("%H:%M:%S%.3f").to_string()).small().color(p.muted));
                     let (arrow, color) = match m.direction {
-                        Direction::Sent => ("⬆", p.orange),
-                        Direction::Received => ("⬇", p.green),
+                        Direction::Sent => (icon::ARROW_UP, p.orange),
+                        Direction::Received => (icon::ARROW_DOWN, p.green),
                     };
                     ui.label(RichText::new(arrow).color(color));
                     if m.binary {
@@ -803,7 +807,7 @@ impl ResponseState {
 fn show_error(ui: &mut Ui, error: &str) {
     let p = pal(ui);
     let (title, detail) = error.split_once('\n').unwrap_or((error, ""));
-    ui.label(RichText::new(title).color(p.red));
+    kit::note(ui, kit::Tone::Error, title);
     if !detail.is_empty() {
         ui.label(RichText::new(detail).small().color(p.muted));
     }

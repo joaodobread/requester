@@ -1,11 +1,12 @@
 //! Suítes de testes: rodar requests em sequência e mostrar o que passou.
 
+use super::kit::{self, icon, icon_button};
 use super::response::duration;
-use super::widgets::{hint, icon_button, named, pal, primary_button};
+use super::widgets::{named, pal};
 use super::{Action, App};
 use crate::model::*;
 use crate::script::{Status, Test};
-use egui::{RichText, ScrollArea, TextEdit, Ui, vec2};
+use egui::{RichText, ScrollArea, Ui, vec2};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -220,20 +221,21 @@ pub fn list(ui: &mut Ui, ws: &Workspace, needle: &str, actions: &mut Vec<Action>
     let p = pal(ui);
     if ws.suites.is_empty() {
         let text = tr!(
-            "A suite runs several requests in order and shows what passed.\n\nEach request says what to expect in its Tests tab. To test a folder, right-click it and choose “Run tests”.",
-            "Uma suíte roda várias requests em ordem e mostra o que passou.\n\nCada request diz o que esperar na aba Testes. Para testar uma pasta, clique nela com o botão direito e escolha “Rodar testes”."
+            "A suite runs several requests in order and shows what passed. Each request says what to expect in its Tests tab. To test a folder, right-click it and choose “Run tests”.",
+            "Uma suíte roda várias requests em ordem e mostra o que passou. Cada request diz o que esperar na aba Testes. Para testar uma pasta, clique nela com o botão direito e escolha “Rodar testes”."
         );
-        ui.label(RichText::new(text).color(p.muted));
+        kit::empty(ui, icon::FLASK, tr!("No suites yet", "Nenhuma suíte ainda"), text);
         return;
     }
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for s in ws.suites.iter().filter(|s| s.name.to_lowercase().contains(needle)) {
             ui.horizontal(|ui| {
-                if icon_button(ui, "▶", &trf!("Run “{}”", "Rodar “{}”", s.name)).clicked() {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icon_button(ui, icon::PLAY, &trf!("Run “{}”", "Rodar “{}”", s.name)).clicked() {
                     actions.push(Action::RunTests(s.id));
                 }
-                let button = egui::Button::new(&s.name).frame(false).truncate().min_size(vec2(ui.available_width(), 26.0));
-                let r = ui.add(button);
+                let r = kit::row(ui, false, egui::Sense::click(), &s.name);
+                kit::cut_text(ui, r.rect.left_center() + vec2(8.0, 0.0), r.rect.right() - 8.0, &s.name, 14.0, p.text);
                 if r.clicked() {
                     actions.push(Action::OpenSuite(s.id));
                 }
@@ -255,18 +257,18 @@ pub fn dialog(ui: &mut Ui, ws: &mut Workspace, id: Uuid, search: &mut String, ru
     let run = run.filter(|r| r.source == id);
     let running = run.is_some_and(Run::running);
     let index = ws.suites.iter().position(|s| s.id == id);
-    ui.set_width((if index.is_some() { 980.0_f32 } else { 680.0 }).min(screen.x - 80.0));
+    kit::width(ui, if index.is_some() { kit::Size::L } else { kit::Size::M });
     match index {
-        Some(_) => super::dialogs::title(ui, tr!("Test suite", "Suíte de testes"), close),
+        Some(_) => kit::title(ui, tr!("Test suite", "Suíte de testes"), close),
         None => {
             let name = ws.node(id).map(|n| n.name().to_owned()).unwrap_or_default();
-            super::dialogs::title(ui, &trf!("Tests of “{name}”", "Testes de “{name}”"), close);
+            kit::title(ui, &trf!("Tests of “{name}”", "Testes de “{name}”"), close);
         }
     };
     ui.horizontal(|ui| {
         if let Some(i) = index {
             let suite = &mut ws.suites[i];
-            let r = ui.add(TextEdit::singleline(&mut suite.name).desired_width(300.0).margin(vec2(8.0, 6.0)));
+            let r = ui.add(kit::field(ui, &mut suite.name, tr!("Name", "Nome")).desired_width(300.0));
             named(&r, tr!("Suite name", "Nome da suíte"));
             changed |= r.changed();
             changed |= ui.checkbox(&mut suite.stop_on_failure, tr!("Stop at the first failure", "Parar na primeira falha")).changed();
@@ -275,10 +277,10 @@ pub fn dialog(ui: &mut Ui, ws: &mut Workspace, id: Uuid, search: &mut String, ru
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if running {
-                if ui.add(egui::Button::new(tr!("Stop", "Parar")).min_size(vec2(106.0, 30.0))).clicked() {
+                if kit::action(ui, icon::STOP, tr!("Stop", "Parar")).clicked() {
                     actions.push(Action::StopTests);
                 }
-            } else if primary_button(ui, tr!("Run tests", "Rodar testes"), 106.0).clicked() {
+            } else if kit::primary(ui, tr!("Run tests", "Rodar testes")).clicked() {
                 actions.push(Action::RunTests(id));
             }
             let env = ws.active_environment().map_or(tr!("No environment", "Sem ambiente").to_owned(), |e| trf!("Environment: {}", "Ambiente: {}", e.name));
@@ -307,7 +309,7 @@ fn steps(ui: &mut Ui, ws: &mut Workspace, index: usize, search: &mut String, hei
     let p = pal(ui);
     let steps = ws.suites[index].steps.clone();
     let mut new = steps.clone();
-    ui.label(RichText::new(tr!("Runs in this order", "Roda nesta ordem")).strong());
+    kit::section(ui, tr!("Runs in this order", "Roda nesta ordem"));
     ScrollArea::vertical().id_salt("passos").max_height(height * 0.45).min_scrolled_height(height * 0.45).auto_shrink([false, false]).show(ui, |ui| {
         if steps.is_empty() {
             ui.label(RichText::new(tr!("Choose requests or folders below.", "Escolha requests ou pastas abaixo.")).color(p.muted));
@@ -316,13 +318,13 @@ fn steps(ui: &mut Ui, ws: &mut Workspace, index: usize, search: &mut String, hei
             let Some(node) = ws.node(*id) else { continue };
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, "✖", &trf!("Remove “{}”", "Remover “{}”", node.name())).clicked() {
+                    if icon_button(ui, icon::X, &trf!("Remove “{}”", "Remover “{}”", node.name())).clicked() {
                         new.retain(|s| s != id);
                     }
-                    if ui.add_enabled_ui(i + 1 < steps.len(), |ui| icon_button(ui, "⬇", tr!("Move down", "Descer"))).inner.clicked() {
+                    if ui.add_enabled_ui(i + 1 < steps.len(), |ui| icon_button(ui, icon::ARROW_DOWN, tr!("Move down", "Descer"))).inner.clicked() {
                         new.swap(i, i + 1);
                     }
-                    if ui.add_enabled_ui(i > 0, |ui| icon_button(ui, "⬆", tr!("Move up", "Subir"))).inner.clicked() {
+                    if ui.add_enabled_ui(i > 0, |ui| icon_button(ui, icon::ARROW_UP, tr!("Move up", "Subir"))).inner.clicked() {
                         new.swap(i - 1, i);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| label(ui, ws, node));
@@ -331,9 +333,8 @@ fn steps(ui: &mut Ui, ws: &mut Workspace, index: usize, search: &mut String, hei
         }
     });
     ui.add_space(6.0);
-    ui.label(RichText::new(tr!("Add", "Adicionar")).strong());
-    let r = ui.add(TextEdit::singleline(search).hint_text(hint(ui, tr!("Filter requests and folders", "Filtrar requests e pastas"))).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)));
-    named(&r, tr!("Filter what to add", "Filtrar o que adicionar"));
+    kit::section(ui, tr!("Add", "Adicionar"));
+    kit::search(ui, search, tr!("Filter requests and folders", "Filtrar requests e pastas"), tr!("Filter what to add", "Filtrar o que adicionar"), f32::INFINITY);
     fn all<'a>(items: &'a [Node], out: &mut Vec<&'a Node>) {
         for n in items {
             match n {
@@ -351,10 +352,10 @@ fn steps(ui: &mut Ui, ws: &mut Workspace, index: usize, search: &mut String, hei
     let needle = search.trim().to_lowercase();
     nodes.retain(|n| !steps.contains(&n.id()) && (needle.is_empty() || super::llm::path(ws, n.id()).to_lowercase().contains(&needle)));
     let left = (height - (ui.cursor().top() - ui.min_rect().top())).max(80.0);
-    ScrollArea::vertical().id_salt("adicionar").max_height(left).min_scrolled_height(left).auto_shrink([false, false]).show_rows(ui, 26.0, nodes.len(), |ui, range| {
+    ScrollArea::vertical().id_salt("adicionar").max_height(left).min_scrolled_height(left).auto_shrink([false, false]).show_rows(ui, kit::CONTROL, nodes.len(), |ui, range| {
         for n in &nodes[range] {
             ui.horizontal(|ui| {
-                if icon_button(ui, "➕", &trf!("Add “{}”", "Adicionar “{}”", n.name())).clicked() {
+                if icon_button(ui, icon::PLUS, &trf!("Add “{}”", "Adicionar “{}”", n.name())).clicked() {
                     new.push(n.id());
                 }
                 label(ui, ws, n);
@@ -370,8 +371,8 @@ fn label(ui: &mut Ui, ws: &Workspace, node: &Node) {
     let p = pal(ui);
     let parents: Vec<_> = ws.ancestors(node.id()).iter().map(|f| f.name.as_str()).collect();
     match node {
-        Node::Folder(_) => ui.label(RichText::new("📁").color(p.muted)),
-        Node::Request(r) => ui.label(RichText::new(&r.method).small().strong().color(p.method(&r.method))),
+        Node::Folder(_) => ui.label(RichText::new(icon::FOLDER).size(kit::ICON).color(p.muted)),
+        Node::Request(r) => kit::tag(ui, &super::sidebar::tag(r), super::sidebar::tag_color(r, p)),
     };
     ui.add(egui::Label::new(node.name()).truncate()).on_hover_text(parents.join(" / "));
 }
@@ -421,7 +422,7 @@ fn results(ui: &mut Ui, run: Option<&Run>, height: f32, actions: &mut Vec<Action
                         }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let r = ui.add(egui::Button::new(&s.path).frame(false).truncate()).on_hover_text(tr!("Open the request and its response", "Abrir a request e a sua resposta"));
+                        let r = ui.add(egui::Button::new(&s.path).frame(false).truncate() /* guideline: link */).on_hover_text(tr!("Open the request and its response", "Abrir a request e a sua resposta"));
                         if r.clicked() {
                             actions.push(Action::Open(s.id));
                             *close = true;
@@ -441,9 +442,9 @@ fn results(ui: &mut Ui, run: Option<&Run>, height: f32, actions: &mut Vec<Action
             }
             for t in &d.tests {
                 match t.status {
-                    Status::Passed => line(ui, &format!("✔ {}", t.name), p.muted),
+                    Status::Passed => line(ui, &format!("{} {}", icon::CHECK, t.name), p.muted),
                     Status::Skipped => line(ui, &format!("– {}", t.name), p.muted),
-                    Status::Failed => line(ui, &format!("✖ {}: {}", t.name, t.error), p.red),
+                    Status::Failed => line(ui, &format!("{} {}: {}", icon::X, t.name, t.error), p.red),
                 }
             }
         }

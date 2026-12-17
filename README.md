@@ -21,6 +21,7 @@ A native desktop API client, written in Rust with [egui](https://github.com/emil
 - **The whole call**: the Preview tab shows the URL, headers and body with the values in place of the variables, before sending. The Sent tab shows what went out.
 - **Comments in JSON bodies**: `//` and `/* */` stay in your request and are removed when sending.
 - **Documentation** made from your requests and the responses you received, inside the app. Export it as one HTML page or as OpenAPI 3.
+- **One search for everything** (Ctrl+P): find a request, run any command, or paste a cURL and send it.
 - **Drafts**: edits only change the saved request on Ctrl+S.
 - **Imports** Postman v2.x, Insomnia v4/v5, OpenAPI 3.x, Swagger 2.0 (file or URL) and cURL. **Exports** to Postman, Insomnia v4, OpenAPI and cURL.
 - Interface in English and Portuguese, light and dark.

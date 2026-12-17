@@ -13,6 +13,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.33"
+egui-phosphor = "0.11"
 futures-util = { version = "0.3", features = ["sink"] }
 hmac = "0.13.0"
 md-5 = "0.11.0"

@@ -7,6 +7,7 @@ use crate::graphql::Schema;
 use crate::graphql::query::{self, Problem};
 use crate::model::KeyValue;
 use crate::vars::{GENERATORS, Scope, Segment, parse};
+use super::kit::{self, icon, icon_button};
 use egui::text::{CCursor, CCursorRange};
 use egui::{Id, Key, Modifiers, Response, RichText, TextEdit, Ui, vec2};
 
@@ -124,7 +125,7 @@ impl<'a> VarEdit<'a> {
         };
         let edit = match rows {
             Some(n) => TextEdit::multiline(text).desired_rows(n).lock_focus(true),
-            None => TextEdit::singleline(text),
+            None => TextEdit::singleline(text), // guideline: o próprio campo com variáveis
         };
         let out = edit
             .id(id)
@@ -451,54 +452,18 @@ pub fn named(r: &Response, label: &str) {
     r.ctx.accesskit_node_builder(r.id, |n| n.set_label(label));
 }
 
-pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
-    let r = ui.add(egui::Button::new(icon).frame(false).min_size(vec2(26.0, 26.0))).on_hover_text(tip);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-    r
-}
-
 /// Alterna entre a resposta embaixo e ao lado. O desenho mostra como vai ficar.
 pub fn split_button(ui: &mut Ui, side: bool) -> Response {
-    let tip = if side { tr!("Response below the request", "Resposta embaixo da request") } else { tr!("Response beside the request", "Resposta ao lado da request") };
-    let r = ui.add(egui::Button::new("").frame(false).min_size(vec2(26.0, 26.0))).on_hover_text(tip);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-    let stroke = egui::Stroke::new(1.5_f32, if r.hovered() { pal(ui).text } else { pal(ui).muted });
-    let rect = egui::Rect::from_center_size(r.rect.center(), vec2(16.0, 13.0));
-    ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Middle);
     if side {
-        ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+        kit::icon_button(ui, icon::SQUARE_SPLIT_VERTICAL, tr!("Response below the request", "Resposta embaixo da request"))
     } else {
-        ui.painter().vline(rect.center().x, rect.y_range(), stroke);
+        kit::icon_button(ui, icon::SQUARE_SPLIT_HORIZONTAL, tr!("Response beside the request", "Resposta ao lado da request"))
     }
-    r
 }
 
 /// Mostra ou oculta um segredo. O olho riscado diz que o texto está oculto.
 pub fn eye_button(ui: &mut Ui, visible: bool) -> Response {
-    let tip = if visible { tr!("Hide", "Ocultar") } else { tr!("Show", "Mostrar") };
-    let r = ui.add(egui::Button::new("").frame(false).min_size(vec2(26.0, 26.0))).on_hover_text(tip);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
-    let color = if r.hovered() { pal(ui).text } else { pal(ui).muted };
-    let stroke = egui::Stroke::new(1.5_f32, color);
-    let c = r.rect.center();
-    let lid = |side: f32| (-8..=8).map(move |x| x as f32).map(move |x| c + vec2(x, side * 5.0 * (1.0 - (x / 8.0).powi(2))));
-    let outline = lid(-1.0).chain(lid(1.0).rev().skip(1).take(15)).collect();
-    ui.painter().add(egui::Shape::closed_line(outline, stroke));
-    ui.painter().circle_filled(c, 2.4, color);
-    if !visible {
-        let reach = vec2(7.0, -7.0);
-        // A faixa da cor do fundo separa o risco do desenho.
-        ui.painter().line_segment([c - reach, c + reach], egui::Stroke::new(5.0_f32, pal(ui).bg));
-        ui.painter().line_segment([c - reach, c + reach], stroke);
-    }
-    r
-}
-
-pub fn primary_button(ui: &mut Ui, text: &str, width: f32) -> Response {
-    let p = pal(ui);
-    ui.add(
-        egui::Button::new(RichText::new(text).color(p.on_accent).strong()).fill(p.accent).min_size(vec2(width, 30.0)),
-    )
+    if visible { kit::icon_button(ui, icon::EYE, tr!("Hide", "Ocultar")) } else { kit::icon_button(ui, icon::EYE_SLASH, tr!("Show", "Mostrar")) }
 }
 
 /// Texto livre com uma alça embaixo para mudar a altura. Sem `default`, começa ocupando o espaço que há.
@@ -570,7 +535,7 @@ fn table(ui: &mut Ui, id: Id, rows: &mut Vec<KeyValue>, scope: &Scope, hints: (&
                 .label(&key_label)
                 .show(ui)
                 .changed();
-            let value_width = ui.available_width() - if lock { 68.0 } else { 34.0 };
+            let value_width = ui.available_width() - if lock { 72.0 } else { 36.0 };
             edited |= VarEdit::line(&mut row.value, scope, id.with((i, "v")), hints.1)
                 .width(value_width - 16.0)
                 .label(&value_label)
@@ -579,17 +544,18 @@ fn table(ui: &mut Ui, id: Id, rows: &mut Vec<KeyValue>, scope: &Scope, hints: (&
             changed |= edited;
             if lock && !is_blank {
                 let secret = crate::sync::is_secret(row);
-                let (icon, tip) = if secret {
-                    ("🔒", tr!("Secret: the value is not synced. Click to sync it", "Secreta: o valor não é sincronizado. Clique para sincronizar"))
+                let (lock, tip) = if secret {
+                    (icon::LOCK_SIMPLE, tr!("Secret: the value is not synced. Click to sync it", "Secreta: o valor não é sincronizado. Clique para sincronizar"))
                 } else {
-                    ("🔓", tr!("Synced. Click to keep the value on this computer", "Sincronizada. Clique para manter o valor neste computador"))
+                    (icon::LOCK_SIMPLE_OPEN, tr!("Synced. Click to keep the value on this computer", "Sincronizada. Clique para manter o valor neste computador"))
                 };
-                if icon_button(ui, icon, tip).clicked() {
+                let color = if secret { pal(ui).accent } else { pal(ui).muted };
+                if kit::icon_button_in(ui, lock, tip, color).clicked() {
                     row.secret = Some(!secret);
                     changed = true;
                 }
             }
-            if !is_blank && icon_button(ui, "✖", tr!("Remove line", "Remover linha")).clicked() {
+            if !is_blank && icon_button(ui, icon::X, tr!("Remove line", "Remover linha")).clicked() {
                 remove = Some(i);
             }
         });

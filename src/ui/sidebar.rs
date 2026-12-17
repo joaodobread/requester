@@ -1,11 +1,12 @@
-use super::widgets::{hint, icon_button, pal};
-use super::{Action, NewKind};
+use super::kit::{self, icon, icon_button};
+use super::widgets::pal;
+use super::Action;
 use crate::model::*;
 use super::theme::Palette;
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2};
 use uuid::Uuid;
 
-const ROW: f32 = 26.0;
+const ROW: f32 = kit::CONTROL;
 const INDENT: f32 = 14.0;
 
 #[derive(Default)]
@@ -51,11 +52,15 @@ pub fn tag(r: &Request) -> String {
     match (r.protocol, r.body.mode) {
         (Protocol::WebSocket, _) => "WS".into(),
         (_, BodyMode::GraphQl) => "GQL".into(),
-        _ => match r.method.as_str() {
-            "DELETE" => "DEL".into(),
-            "OPTIONS" => "OPT".into(),
-            m => m.chars().take(5).collect(),
-        },
+        _ => short(&r.method),
+    }
+}
+
+pub fn short(method: &str) -> String {
+    match method {
+        "DELETE" => "DEL".into(),
+        "OPTIONS" => "OPT".into(),
+        m => m.chars().take(5).collect(),
     }
 }
 
@@ -108,48 +113,38 @@ fn flatten(ws: &Workspace, items: &[Node], depth: usize, needle: &str, p: &Palet
     }
 }
 
-pub fn new_menu(ui: &mut Ui, parent: Option<Uuid>, actions: &mut Vec<Action>) {
-    for (label, kind) in
-        [(tr!("HTTP request", "Request HTTP"), NewKind::Http), (tr!("GraphQL query", "Query GraphQL"), NewKind::GraphQl), ("WebSocket", NewKind::WebSocket)]
-    {
-        if ui.button(label).clicked() {
-            actions.push(Action::New(parent, kind));
-        }
-    }
-    ui.separator();
-    if ui.button(if parent.is_some() { tr!("Subfolder", "Subpasta") } else { tr!("Folder", "Pasta") }).clicked() {
-        actions.push(Action::NewFolder(parent));
-    }
-}
-
 pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut State, actions: &mut Vec<Action>) -> bool {
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.view, View::Requests, "Requests");
-        ui.selectable_value(&mut state.view, View::Tests, tr!("Suites", "Suítes"));
-        ui.selectable_value(&mut state.view, View::History, tr!("History", "Histórico"));
+        ui.spacing_mut().item_spacing.x = 0.0;
+        kit::tab_value(ui, &mut state.view, View::Requests, "Requests", "");
+        kit::tab_value(ui, &mut state.view, View::Tests, tr!("Suites", "Suítes"), "");
+        kit::tab_value(ui, &mut state.view, View::History, tr!("History", "Histórico"), "");
     });
-    ui.add_space(2.0);
+    kit::line(ui);
     ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            match state.view {
-                View::Requests => {
-                    ui.menu_button(tr!("➕ New", "➕ Novo"), |ui| new_menu(ui, None, actions));
-                }
-                View::Tests => {
-                    if ui.button(tr!("➕ New", "➕ Nova")).on_hover_text(tr!("New test suite", "Nova suíte de testes")).clicked() {
-                        actions.push(Action::NewSuite);
-                    }
-                }
-                View::History => {
-                    if icon_button(ui, "🗑", tr!("Clear history", "Limpar histórico")).clicked() {
-                        actions.push(Action::ClearHistory);
-                    }
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let button = if state.view == View::History { kit::CONTROL } else { kit::action_width(ui, tr!("New", "Novo")) };
+        let width = ui.available_width() - button - 4.0;
+        kit::search(ui, &mut state.search, tr!("Filter", "Filtrar"), tr!("Filter the list", "Filtrar a lista"), width);
+        match state.view {
+            View::Requests => {
+                if kit::action(ui, icon::PLUS, tr!("New", "Novo")).on_hover_text(keys!("N")).clicked() {
+                    actions.push(Action::AskNew(None));
                 }
             }
-            ui.add(TextEdit::singleline(&mut state.search).hint_text(hint(ui, tr!("Filter by name or URL", "Filtrar por nome ou URL"))).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)));
-        });
+            View::Tests => {
+                if kit::action(ui, icon::PLUS, tr!("New", "Novo")).on_hover_text(tr!("New test suite", "Nova suíte de testes")).clicked() {
+                    actions.push(Action::NewSuite);
+                }
+            }
+            View::History => {
+                if icon_button(ui, icon::TRASH, tr!("Clear history", "Limpar histórico")).clicked() {
+                    actions.push(Action::ClearHistory);
+                }
+            }
+        }
     });
-    ui.add_space(4.0);
+    ui.add_space(2.0);
     let needle = state.search.trim().to_lowercase();
     match state.view {
         View::Requests => {}
@@ -166,8 +161,17 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut State, actions: &mut Ve
     let mut rows = vec![];
     flatten(ws, &ws.items, 0, &state.search.trim().to_lowercase(), pal(ui), &mut rows);
     if rows.is_empty() {
-        let text = if ws.items.is_empty() { tr!("Create folders and requests under “New”.", "Crie pastas e requests em “Novo”.") } else { tr!("Nothing found.", "Nada encontrado.") };
-        ui.label(RichText::new(text).color(pal(ui).muted));
+        if ws.items.is_empty() {
+            kit::empty_with(ui, icon::FOLDER_OPEN, tr!("No requests yet", "Nenhuma request ainda"), tr!("Create one or import what you already have.", "Crie uma ou importe o que você já tem."), kit::CONTROL, |ui| {
+                ui.add_space(4.0);
+                if ui.button(tr!("New…", "Novo…")).clicked() {
+                    actions.push(Action::AskNew(None));
+                }
+            });
+        } else {
+            kit::empty(ui, icon::MAGNIFYING_GLASS, tr!("Nothing found", "Nada encontrado"), "");
+        }
+        return false;
     }
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW, rows.len(), |ui, range| {
@@ -181,7 +185,11 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut State, actions: &mut Ve
             if let (Some(id), Some(last)) = (r.dnd_release_payload::<Uuid>(), ws.items.last()) {
                 actions.push(Action::Move(*id, last.id(), DropPos::After));
             }
-            r.context_menu(|ui| new_menu(ui, None, actions));
+            r.context_menu(|ui| {
+                if ui.button(tr!("New…", "Novo…")).clicked() {
+                    actions.push(Action::AskNew(None));
+                }
+            });
         }
     });
     false
@@ -196,7 +204,8 @@ fn show_row(ui: &mut Ui, row: &Row, active: bool, state: &mut State, actions: &m
 
     if let Some(edit) = state.renaming.as_mut().filter(|r| r.id == row.id) {
         let field = Rect::from_min_max(pos2(x + 14.0, rect.top() + 1.0), rect.max - vec2(4.0, 1.0));
-        let r = ui.put(field, TextEdit::singleline(&mut edit.text).id(id.with("nome")).margin(vec2(6.0, 3.0)));
+        let r = ui.put(field, TextEdit::singleline(&mut edit.text) // guideline: dentro da linha
+            .id(id.with("nome")).margin(vec2(6.0, 3.0)));
         if edit.focus {
             edit.focus = false;
             r.request_focus();
@@ -220,30 +229,20 @@ fn show_row(ui: &mut Ui, row: &Row, active: bool, state: &mut State, actions: &m
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, &row.name));
     r.dnd_set_drag_payload(row.id);
     let painter = ui.painter();
-    let round = CornerRadius::same(5);
-    if active {
-        painter.rect_filled(rect, round, p.selection);
-    } else if r.hovered() || r.context_menu_opened() {
-        painter.rect_filled(rect, round, p.hover);
-    }
+    let round = CornerRadius::same(6);
+    kit::row_back(ui, rect, active, r.hovered() || r.context_menu_opened());
     let mid = rect.center().y;
-    let mut text_x = x + 14.0;
+    let text_x;
     if let Some(open) = row.folder {
-        let c = pos2(x + 4.0, mid);
-        let points = if open {
-            vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)]
-        } else {
-            vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)]
-        };
-        painter.add(egui::Shape::convex_polygon(points, p.muted, Stroke::NONE));
+        let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        painter.text(pos2(x + 4.0, mid), Align2::CENTER_CENTER, caret, FontId::proportional(12.0), p.muted);
+        painter.text(pos2(x + 20.0, mid), Align2::CENTER_CENTER, if open { icon::FOLDER_OPEN } else { icon::FOLDER }, FontId::proportional(kit::ICON), p.muted);
+        text_x = x + 34.0;
     } else {
-        painter.text(pos2(x, mid), Align2::LEFT_CENTER, &row.tag, FontId::proportional(11.0), row.color);
+        painter.text(pos2(x, mid), Align2::LEFT_CENTER, &row.tag, kit::tag_font(), row.color);
         text_x = x + 38.0;
     }
-    let mut job = egui::text::LayoutJob::simple_singleline(row.name.clone(), FontId::proportional(14.0), p.text);
-    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - text_x - if row.unsaved { 18.0 } else { 4.0 }).max(10.0));
-    let galley = painter.layout_job(job);
-    painter.galley(pos2(text_x, mid - galley.size().y / 2.0), galley, p.text);
+    kit::cut_text(ui, pos2(text_x, mid), rect.right() - if row.unsaved { 18.0 } else { 4.0 }, &row.name, 14.0, p.text);
 
     if row.unsaved {
         painter.circle_filled(pos2(rect.right() - 9.0, mid), 3.0, p.accent);
@@ -287,7 +286,9 @@ fn show_row(ui: &mut Ui, row: &Row, active: bool, state: &mut State, actions: &m
     }
     r.context_menu(|ui| {
         if row.folder.is_some() {
-            ui.menu_button(tr!("New", "Novo"), |ui| new_menu(ui, Some(row.id), actions));
+            if ui.button(tr!("New…", "Novo…")).clicked() {
+                actions.push(Action::AskNew(Some(row.id)));
+            }
             if ui.button(tr!("Run tests", "Rodar testes")).clicked() {
                 actions.push(Action::RunTests(row.id));
             }
@@ -333,7 +334,7 @@ fn show_row(ui: &mut Ui, row: &Row, active: bool, state: &mut State, actions: &m
 fn history(ui: &mut Ui, ws: &Workspace, needle: &str, actions: &mut Vec<Action>) {
     let p = pal(ui);
     if ws.history.is_empty() {
-        ui.label(RichText::new(tr!("Sent requests show up here.", "As requests enviadas aparecem aqui.")).color(p.muted));
+        kit::empty(ui, icon::CLOCK_COUNTER_CLOCKWISE, tr!("Nothing sent yet", "Nada enviado ainda"), tr!("Sent requests show up here.", "As requests enviadas aparecem aqui."));
         return;
     }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -341,31 +342,26 @@ fn history(ui: &mut Ui, ws: &Workspace, needle: &str, actions: &mut Vec<Action>)
             if !needle.is_empty() && !h.request.url.to_lowercase().contains(needle) {
                 continue;
             }
-            let mut job = egui::text::LayoutJob::default();
-            let font = FontId::proportional(13.0);
-            let mut add = |t: &str, c| job.append(t, 0.0, egui::TextFormat::simple(font.clone(), c));
-            add(&format!("{}  ", tag(&h.request)), tag_color(&h.request, p));
-            match h.status {
-                Some(s) => add(&format!("{s}  "), p.status(s)),
-                None => add(tr!("error  ", "erro  "), p.red),
-            }
-            add(&format!("{}\n", h.at.format(tr!("%b %-d %H:%M:%S", "%d/%m %H:%M:%S"))), p.muted);
-            let url: String = h.request.url.chars().take(90).collect();
-            for s in super::highlight::url(&url, font.clone(), p).sections {
-                job.append(&url[s.byte_range], 0.0, s.format);
-            }
-            job.wrap = egui::text::TextWrapping {
-                max_width: ui.available_width() - 20.0,
-                max_rows: 2,
-                break_anywhere: true,
-                ..Default::default()
+            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &h.request.url));
+            kit::row_back(ui, rect, false, r.hovered() || r.has_focus());
+            let (top, bottom) = (rect.top() + 14.0, rect.top() + 31.0);
+            ui.painter().text(pos2(rect.left() + 6.0, top), Align2::LEFT_CENTER, tag(&h.request), kit::tag_font(), tag_color(&h.request, p));
+            let (status, color) = match h.status {
+                Some(s) => (s.to_string(), p.status(s)),
+                None => (tr!("error", "erro").to_owned(), p.red),
             };
+            kit::cut_text(ui, pos2(rect.left() + 44.0, top), rect.right(), &status, 12.0, color);
+            let when = h.at.format(tr!("%b %-d %H:%M:%S", "%d/%m %H:%M:%S")).to_string();
+            ui.painter().text(pos2(rect.right() - 6.0, top), Align2::RIGHT_CENTER, when, FontId::proportional(12.0), p.muted);
+            let url: String = h.request.url.chars().take(90).collect();
+            let mut job = super::highlight::url(&url, FontId::proportional(13.0), p);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 12.0);
             let galley = ui.painter().layout_job(job);
-            let button = egui::Button::new(galley).frame(false).min_size(vec2(ui.available_width(), 40.0));
-            if ui.add(button).on_hover_text(tr!("Open as it was sent", "Abrir como foi enviada")).clicked() {
+            ui.painter().galley(pos2(rect.left() + 6.0, bottom - galley.size().y / 2.0), galley, p.text);
+            if r.on_hover_text(tr!("Open as it was sent", "Abrir como foi enviada")).clicked() {
                 actions.push(Action::Restore(i));
             }
-            ui.separator();
         }
     });
 }

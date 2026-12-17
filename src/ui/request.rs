@@ -1,6 +1,7 @@
+use super::kit::{self, icon, icon_button};
 use super::call::Call;
 use super::highlight::{Syntax, check_json, format_json};
-use super::widgets::{VarEdit, eye_button, hint, icon_button, kv_table, named, notes, pal, primary_button};
+use super::widgets::{VarEdit, eye_button, kv_table, named, notes, pal};
 use super::{Action, PickTarget, graphql};
 use crate::answers::{Answer, CALL};
 use crate::checks::{self, Check, Kind, Op};
@@ -82,17 +83,17 @@ pub fn show(
     let mut changed = false;
 
     ui.horizontal(|ui| {
-        let name = TextEdit::singleline(&mut req.name)
-            .frame(false)
+        let name = TextEdit::singleline(&mut req.name) // guideline: o nome é um título editável
+            .frame(false) // guideline: idem
             .font(egui::TextStyle::Heading)
             .hint_text(tr!("Request name", "Nome da request"))
-            .desired_width(ui.available_width() - 190.0);
+            .desired_width(ui.available_width() - 220.0);
         changed |= ui.add(name).changed();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(inherited.unsaved, egui::Button::new(tr!("Save", "Salvar"))).on_hover_text(keys!("S")).clicked() {
+            if ui.add_enabled_ui(inherited.unsaved, |ui| kit::action(ui, icon::FLOPPY_DISK, tr!("Save", "Salvar"))).inner.on_hover_text(keys!("S")).clicked() {
                 actions.push(Action::Save(req.id));
             }
-            if !ws && ui.button(tr!("Copy cURL", "Copiar cURL")).on_hover_text(tr!("With the variables already resolved", "Com as variáveis já resolvidas")).clicked() {
+            if !ws && kit::action(ui, icon::COPY, tr!("Copy cURL", "Copiar cURL")).on_hover_text(tr!("With the variables already resolved", "Com as variáveis já resolvidas")).clicked() {
                 actions.push(Action::CopyCurl(req.id));
             }
         });
@@ -106,32 +107,29 @@ pub fn show(
     }
     let count = |list: &[KeyValue]| list.iter().filter(|p| p.enabled && !p.is_blank()).count();
     ui.horizontal_wrapped(|ui| {
-        let badge = |label: &str, n: usize| if n > 0 { format!("{label} ({n})") } else { label.to_owned() };
+        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         let named = urlparts::path_param_names(&req.url).len();
-        ui.selectable_value(tab, Tab::Params, badge(tr!("Params", "Parâmetros"), count(&req.params) + named));
-        ui.selectable_value(tab, Tab::Headers, badge(tr!("Headers", "Cabeçalhos"), count(&req.headers)));
+        kit::tab_value(ui, tab, Tab::Params, tr!("Params", "Parâmetros"), &kit::count(count(&req.params) + named));
+        kit::tab_value(ui, tab, Tab::Headers, tr!("Headers", "Cabeçalhos"), &kit::count(count(&req.headers)));
         let auth = match req.auth.kind {
-            AuthKind::Inherit | AuthKind::None => tr!("Auth", "Autenticação").into(),
-            k => trf!("Auth ({})", "Autenticação ({})", kind_label(k)),
+            AuthKind::Inherit | AuthKind::None => "",
+            k => kind_label(k),
         };
-        ui.selectable_value(tab, Tab::Auth, auth);
+        kit::tab_value(ui, tab, Tab::Auth, tr!("Auth", "Autenticação"), auth);
         if !ws {
-            let body = match req.body.mode {
-                BodyMode::None => tr!("Body", "Corpo").into(),
-                m => trf!("Body ({})", "Corpo ({})", m.label()),
-            };
-            ui.selectable_value(tab, Tab::Body, body);
+            let mode = if req.body.mode == BodyMode::None { "" } else { req.body.mode.label() };
+            kit::tab_value(ui, tab, Tab::Body, tr!("Body", "Corpo"), mode);
         }
-        ui.selectable_value(tab, Tab::Scripts, badge("Scripts", req.scripts.count()));
+        kit::tab_value(ui, tab, Tab::Scripts, "Scripts", &kit::count(req.scripts.count()));
         if !ws {
-            ui.selectable_value(tab, Tab::Tests, badge(tr!("Tests", "Testes"), req.checks.iter().filter(|c| c.enabled).count()));
+            kit::tab_value(ui, tab, Tab::Tests, tr!("Tests", "Testes"), &kit::count(req.checks.iter().filter(|c| c.enabled).count()));
         }
-        ui.selectable_value(tab, Tab::Docs, tr!("Notes", "Notas"));
+        kit::tab_value(ui, tab, Tab::Docs, tr!("Notes", "Notas"), "");
         if !ws {
-            ui.selectable_value(tab, Tab::Preview, tr!("Preview", "Prévia")).on_hover_text(tr!("The whole call, with the values in place of the variables", "A chamada completa, com os valores no lugar das variáveis"));
+            kit::tab_value(ui, tab, Tab::Preview, tr!("Preview", "Prévia"), "").on_hover_text(tr!("The whole call, with the values in place of the variables", "A chamada completa, com os valores no lugar das variáveis"));
         }
     });
-    ui.separator();
+    kit::line(ui);
 
     if *tab == Tab::Body && req.body.mode == BodyMode::GraphQl {
         // O explorador e o editor têm cada um a própria rolagem.
@@ -194,9 +192,9 @@ fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Ans
                 ui.set_opacity(0.5);
             }
             let kind = c.kind();
-            let combo = egui::ComboBox::from_id_salt(id.with((i, "alvo"))).selected_text(kind.label()).width(130.0).show_ui(ui, |ui| {
+            let combo = kit::combo(id.with((i, "alvo")), kind.label(), 130.0).show_ui(ui, |ui| {
                 for k in Kind::ALL {
-                    if ui.selectable_label(k == kind, k.label()).clicked() && k != kind {
+                    if kit::choice(ui, k == kind, k.label()).clicked() && k != kind {
                         c.key = if k == Kind::Json { "$.".into() } else { k.start().into() };
                         changed = true;
                     }
@@ -211,7 +209,7 @@ fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Ans
             };
             if let Some((example, prefix)) = prefix {
                 let mut name = c.key[prefix.len()..].to_owned();
-                let field = TextEdit::singleline(&mut name).font(egui::TextStyle::Monospace).hint_text(hint(ui, example)).desired_width(free * 0.45).margin(vec2(8.0, 5.0));
+                let field = kit::field(ui, &mut name, example).font(egui::TextStyle::Monospace).desired_width(free * 0.45);
                 let r = ui.add(field);
                 named(&r, &trf!("Field {}", "Campo {}", i + 1));
                 if r.changed() {
@@ -221,13 +219,13 @@ fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Ans
                     changed = true;
                 }
             }
-            let combo = egui::ComboBox::from_id_salt(id.with((i, "op"))).selected_text(c.op.label()).width(140.0).height(400.0).show_ui(ui, |ui| {
+            let combo = kit::combo(id.with((i, "op")), c.op.label(), 140.0).show_ui(ui, |ui| {
                 for op in Op::ALL {
                     changed |= ui.selectable_value(&mut c.op, op, op.label()).changed();
                 }
             });
             named(&combo.response, &trf!("Comparison {}", "Comparação {}", i + 1));
-            let rest = ui.available_width() - 50.0;
+            let rest = ui.available_width() - 52.0;
             if c.op.has_value() {
                 let example = match kind {
                     Kind::Status => tr!("200 or 2xx", "200 ou 2xx"),
@@ -236,7 +234,7 @@ fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Ans
                 };
                 changed |= VarEdit::line(&mut c.value, scope, id.with((i, "v")), example).width(rest).label(&trf!("Expected {}", "Esperado {}", i + 1)).show(ui).changed();
             }
-            if icon_button(ui, "✖", tr!("Remove line", "Remover linha")).clicked() {
+            if icon_button(ui, icon::X, tr!("Remove line", "Remover linha")).clicked() {
                 remove = Some(i);
             }
         });
@@ -250,7 +248,7 @@ fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Ans
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if ui.button(tr!("➕ Add test", "➕ Adicionar teste")).clicked() {
+        if kit::action(ui, icon::PLUS, tr!("Add test", "Adicionar teste")).clicked() {
             list.push(match list.iter().any(|c| c.key == "status") {
                 false => Check::new("status", Op::Equals, "200"),
                 true => Check::new("$.", Op::Exists, ""),
@@ -331,10 +329,10 @@ pub fn scripts_editor(ui: &mut Ui, id: Id, scripts: &mut Scripts, has_post: bool
     let mut after: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false) && has_post;
     let mut changed = false;
     ui.horizontal(|ui| {
-        let mark = |label: &str, code: &str| if code.trim().is_empty() { label.to_owned() } else { format!("{label} •") };
-        ui.selectable_value(&mut after, false, mark(tr!("Pre-request", "Antes do envio"), &scripts.pre));
+        let mark = |code: &str| if code.trim().is_empty() { "" } else { "•" };
+        kit::tab_value(ui, &mut after, false, tr!("Pre-request", "Antes do envio"), mark(&scripts.pre));
         if has_post {
-            ui.selectable_value(&mut after, true, mark(tr!("Post-response", "Depois da resposta"), &scripts.post));
+            kit::tab_value(ui, &mut after, true, tr!("Post-response", "Depois da resposta"), mark(&scripts.post));
         }
         ui.menu_button(tr!("Snippets", "Exemplos"), |ui| {
             for (en, pt, _, code) in SNIPPETS.iter().filter(|s| s.2 == after) {
@@ -390,27 +388,24 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
         let ws = req.protocol == Protocol::WebSocket;
         let label = if ws { "WebSocket".to_owned() } else { req.method.clone() };
         let color = if ws { p.purple } else { p.method(&req.method) };
-        egui::ComboBox::from_id_salt(id.with("metodo"))
-            .selected_text(RichText::new(label).strong().color(color))
-            .width(104.0)
-            .height(400.0)
+        kit::combo(id.with("metodo"), RichText::new(label).strong().color(color), 104.0)
             .show_ui(ui, |ui| {
                 for m in METHODS {
                     let on = !ws && req.method == m;
-                    if ui.selectable_label(on, RichText::new(m).color(p.method(m))).clicked() {
+                    if kit::choice(ui, on, RichText::new(m).color(p.method(m))).clicked() {
                         req.method = m.into();
                         req.protocol = Protocol::Http;
                         changed = true;
                     }
                 }
-                if ui.selectable_label(ws, RichText::new("WebSocket").color(p.purple)).clicked() {
+                if kit::choice(ui, ws, RichText::new("WebSocket").color(p.purple)).clicked() {
                     req.protocol = Protocol::WebSocket;
                     changed = true;
                 }
                 ui.separator();
                 ui.label(RichText::new(tr!("Other method", "Outro método")).small().color(p.muted));
                 let mut custom = req.method.clone();
-                if ui.add(TextEdit::singleline(&mut custom).desired_width(90.0)).changed() {
+                if ui.add(kit::field(ui, &mut custom, "").desired_width(90.0)).changed() {
                     req.method = custom.trim().to_uppercase();
                     req.protocol = Protocol::Http;
                     changed = true;
@@ -418,7 +413,7 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
             });
 
         let example = if ws { tr!("wss://example.com/socket", "wss://exemplo.com/socket") } else { tr!("https://api.example.com/users/:id  or paste a cURL", "https://api.exemplo.com/users/:id  ou cole um cURL") };
-        let width = ui.available_width() - 130.0;
+        let width = ui.available_width() - 122.0;
         let url = VarEdit::line(&mut req.url, scope, url_id, example).syntax(Syntax::Url).width(width).label("URL").show(ui);
         if url.changed() {
             changed = true;
@@ -434,10 +429,10 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
         }
         if busy {
             let text = if ws { tr!("Disconnect", "Desconectar") } else { tr!("Cancel", "Cancelar") };
-            if ui.add(egui::Button::new(text).min_size(vec2(106.0, 30.0))).clicked() {
+            if ui.add(egui::Button::new(text).min_size(vec2(96.0, kit::CONTROL))).clicked() {
                 actions.push(Action::Cancel(req.id));
             }
-        } else if primary_button(ui, if ws { tr!("Connect", "Conectar") } else { tr!("Send", "Enviar") }, 106.0).on_hover_text(keys!("Enter")).clicked() {
+        } else if kit::primary(ui, if ws { tr!("Connect", "Conectar") } else { tr!("Send", "Enviar") }).on_hover_text(keys!("Enter")).clicked() {
             actions.push(Action::Send(req.id));
         }
     });
@@ -451,7 +446,7 @@ fn params(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope) -> bool {
     if names.is_empty() {
         ui.label(RichText::new(tr!("Tip: write /:name in the URL to create a named parameter.", "Dica: escreva /:nome na URL para criar um parâmetro nomeado.")).small().color(p.muted));
     } else {
-        ui.label(RichText::new(tr!("Named parameters", "Parâmetros nomeados")).strong());
+        kit::section(ui, tr!("Named parameters", "Parâmetros nomeados"));
         for name in &names {
             let Some(row) = req.path_params.iter_mut().find(|r| &r.key == name) else { continue };
             ui.horizontal(|ui| {
@@ -459,14 +454,14 @@ fn params(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope) -> bool {
                 ui.add_space((150.0 - label.rect.width()).max(0.0));
                 changed |= VarEdit::line(&mut row.value, scope, id.with(("caminho", name)), tr!("Value", "Valor"))
                     .label(name)
-                    .width(ui.available_width() - 50.0)
+                    .width(ui.available_width() - 52.0)
                     .show(ui)
                     .changed();
             });
         }
         ui.add_space(8.0);
     }
-    ui.label(RichText::new("Query").strong());
+    kit::section(ui, "Query");
     if kv_table(ui, id.with("query"), &mut req.params, scope, (tr!("Parameter", "Parâmetro"), tr!("Value", "Valor"))) {
         urlparts::url_from_params(req);
         changed = true;
@@ -478,14 +473,14 @@ fn secret(ui: &mut Ui, id: Id, text: &mut String, scope: &Scope, label: &str) ->
     let mut visible: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
     let mut changed = false;
     ui.horizontal(|ui| {
-        let width = ui.available_width() - 50.0;
+        let width = ui.available_width() - 52.0;
         // Uma referência a variável não é segredo: melhor poder lê-la, e já durante a digitação.
         let typing = !text.is_empty() && (CALL.starts_with(text.as_str()) || text == "{");
         let reference = typing || text.contains("{{") || text.contains(CALL);
         if visible || text.is_empty() || reference {
             changed = VarEdit::line(text, scope, id.with("campo"), "").label(label).width(width).show(ui).changed();
         } else {
-            let field = TextEdit::singleline(text).id(id.with("campo")).password(true).desired_width(width).margin(vec2(8.0, 6.0));
+            let field = kit::field(ui, text, "").id(id.with("campo")).password(true).desired_width(width);
             changed = ui.add(field).changed();
         }
         if !reference && eye_button(ui, visible).clicked() {
@@ -498,7 +493,7 @@ fn secret(ui: &mut Ui, id: Id, text: &mut String, scope: &Scope, label: &str) ->
 
 pub fn auth_editor(ui: &mut Ui, id: Id, auth: &mut Auth, scope: &Scope) -> bool {
     let before = auth.kind;
-    egui::ComboBox::from_id_salt(id).selected_text(kind_label(auth.kind)).width(180.0).show_ui(ui, |ui| {
+    kit::combo(id, kind_label(auth.kind), 180.0).show_ui(ui, |ui| {
         for k in [AuthKind::Inherit, AuthKind::None, AuthKind::Bearer, AuthKind::Basic, AuthKind::ApiKey] {
             ui.selectable_value(&mut auth.kind, k, kind_label(k));
         }
@@ -507,7 +502,7 @@ pub fn auth_editor(ui: &mut Ui, id: Id, auth: &mut Auth, scope: &Scope) -> bool 
     ui.add_space(4.0);
     let mut text = |ui: &mut Ui, label: &str, value: &mut String| {
         ui.label(label);
-        let width = ui.available_width() - 50.0;
+        let width = ui.available_width() - 52.0;
         changed |= VarEdit::line(value, scope, id.with(label), "").label(label).width(width).show(ui).changed();
     };
     match auth.kind {
@@ -541,7 +536,7 @@ fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, gql: &mut graphql
     let before = b.mode;
     let mut changed = false;
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt(id.with("modo")).selected_text(b.mode.label()).width(170.0).height(400.0).show_ui(
+        kit::combo(id.with("modo"), b.mode.label(), 170.0).show_ui(
             ui,
             |ui| {
                 for m in BodyMode::ALL {
@@ -576,7 +571,7 @@ fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, gql: &mut graphql
     ui.add_space(2.0);
     match b.mode {
         BodyMode::None => {
-            ui.label(RichText::new(tr!("This request has no body.", "Esta request não envia corpo.")).color(p.muted));
+            kit::empty(ui, icon::FILE_DASHED, "", tr!("This request has no body.", "Esta request não envia corpo."));
         }
         BodyMode::Json | BodyMode::Xml | BodyMode::Text => {
             let syntax = match b.mode {
@@ -628,9 +623,7 @@ fn multipart(
             });
             let total = ui.available_width();
             changed |= VarEdit::line(&mut part.key, scope, id.with((i, "k")), tr!("Field", "Campo")).width(total * 0.24).show(ui).changed();
-            egui::ComboBox::from_id_salt(id.with((i, "tipo")))
-                .selected_text(if part.is_file { tr!("File", "Arquivo") } else { tr!("Text", "Texto") })
-                .width(84.0)
+            kit::combo(id.with((i, "tipo")), if part.is_file { tr!("File", "Arquivo") } else { tr!("Text", "Texto") }, 84.0)
                 .show_ui(ui, |ui| {
                     changed |= ui.selectable_value(&mut part.is_file, false, tr!("Text", "Texto")).changed();
                     changed |= ui.selectable_value(&mut part.is_file, true, tr!("File", "Arquivo")).changed();
@@ -639,15 +632,15 @@ fn multipart(
             let width = (ui.available_width() - 200.0 - extra).max(60.0);
             let example = if part.is_file { tr!("File path", "Caminho do arquivo") } else { tr!("Value", "Valor") };
             changed |= VarEdit::line(&mut part.value, scope, id.with((i, "v")), example).width(width).show(ui).changed();
-            if part.is_file && !is_blank && ui.button("…").on_hover_text(tr!("Choose file", "Escolher arquivo")).clicked() {
+            if part.is_file && !is_blank && icon_button(ui, icon::FOLDER_OPEN, tr!("Choose file", "Escolher arquivo")).clicked() {
                 actions.push(Action::PickFile(PickTarget::Part(request, i)));
             }
-            let width = (ui.available_width() - 50.0).max(40.0);
+            let width = (ui.available_width() - 52.0).max(40.0);
             changed |= VarEdit::line(&mut part.content_type, scope, id.with((i, "c")), "Content-Type")
                 .width(width)
                 .show(ui)
                 .changed();
-            if !is_blank && icon_button(ui, "✖", tr!("Remove field", "Remover campo")).clicked() {
+            if !is_blank && icon_button(ui, icon::X, tr!("Remove field", "Remover campo")).clicked() {
                 remove = Some(i);
             }
         });
