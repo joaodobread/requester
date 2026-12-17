@@ -452,6 +452,9 @@ impl<'a> Builder<'a> {
             }
             BodyMode::GraphQl => {
                 let mut v = json!({"query": b.graphql_query});
+                if let Some(name) = crate::graphql::query::parse(&b.graphql_query).operation_name(&b.graphql_operation) {
+                    v["operationName"] = name.into();
+                }
                 if let Some(variables) = self.sample(&b.graphql_variables, scope) {
                     v["variables"] = variables;
                 }

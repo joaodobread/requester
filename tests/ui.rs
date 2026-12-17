@@ -1002,3 +1002,160 @@ fn documentation_from_requests_and_responses() {
     click(&mut h, "Open request");
     assert_eq!(h.state().ws.request(h.state().ws.active_tab.unwrap()).unwrap().name, "Rota 0");
 }
+
+/// Responde a introspecção com um schema de exemplo e o resto com o próprio corpo recebido.
+fn graphql_server() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            let (mut all, mut buf) = (vec![], [0; 4096]);
+            while let Ok(n @ 1..) = s.read(&mut buf) {
+                all.extend(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&all).into_owned();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let reply = if head.starts_with("POST /fechado") {
+                r#"{"errors": [{"message": "introspection is disabled"}]}"#.to_owned()
+            } else if !body.contains("__schema") {
+                format!("{{\"data\": null, \"recebido\": {body}}}")
+            } else if head.to_lowercase().contains("authorization: bearer abc123") {
+                include_str!("graphql-schema.json").to_owned()
+            } else {
+                r#"{"errors": [{"message": "sem token"}]}"#.to_owned()
+            };
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+        }
+    });
+    port
+}
+
+/// Troca todo o texto do campo.
+fn replace(h: &mut Harness<App>, label: &str, text: &str) {
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    h.event(Event::Text(text.into()));
+    h.run_steps(3);
+}
+
+fn check_box(h: &mut Harness<App>, label: &str) {
+    h.get_by_role_and_label(Role::CheckBox, label).click();
+    h.run_steps(4);
+}
+
+#[test]
+fn graphql_explorer_builds_and_checks_the_query() {
+    let port = graphql_server();
+    let request = Request {
+        name: "Loja".into(),
+        method: "POST".into(),
+        url: "{{host}}/graphql".into(),
+        auth: Auth { kind: AuthKind::Bearer, token: "abc123".into(), ..Default::default() },
+        body: Body { mode: BodyMode::GraphQl, ..Default::default() },
+        ..Default::default()
+    };
+    let id = request.id;
+    let ws = Workspace {
+        items: vec![Node::Request(Box::new(request))],
+        globals: vec![KeyValue::new("host", format!("http://127.0.0.1:{port}"))],
+        open_tabs: vec![id],
+        active_tab: Some(id),
+        ..Default::default()
+    };
+    let (mut h, dir) = start(Some(ws));
+    click(&mut h, "Body (GraphQL)");
+    shot(&mut h, "gql-0-sem-schema");
+    click(&mut h, "Load schema");
+    wait(&mut h, "o schema", |h| h.query_by_label("Search the schema").is_some());
+
+    // Montar com cliques: variáveis entram na query e no JSON.
+    check_box(&mut h, "produto");
+    let b = active(&h).body;
+    assert_eq!(b.graphql_query, "query Query($id: ID!) {\n  produto(id: $id) {\n    id\n  }\n}");
+    assert_eq!(b.graphql_variables, "{\n  \"id\": \"\"\n}");
+    check_box(&mut h, "nome");
+    shot(&mut h, "gql-1-explorador");
+    h.state_mut().ws.settings.side_by_side = true;
+    h.run_steps(4);
+    click(&mut h, "Open avaliacoes");
+    check_box(&mut h, "nota");
+    assert!(active(&h).body.graphql_query.contains("    nome\n    avaliacoes {\n      nota\n    }"), "{}", active(&h).body.graphql_query);
+    shot(&mut h, "gql-2-lado-a-lado");
+    h.state_mut().ws.settings.side_by_side = false;
+    h.run_steps(3);
+    check_box(&mut h, "produto");
+    let b = active(&h).body;
+    assert_eq!((b.graphql_query.as_str(), b.graphql_variables.as_str()), ("", ""));
+
+    // Digitar: sugestões pelo lugar do cursor, e erros.
+    replace(&mut h, "GraphQL query", "{ eu { em");
+    h.run_steps(3);
+    shot(&mut h, "gql-3-sugestoes");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(active(&h).body.graphql_query, "{ eu { email");
+    replace(&mut h, "GraphQL query", "{ eu { emial codigo } busca { x } }");
+    h.run_steps(3);
+    shot(&mut h, "gql-4-erros");
+    assert!(h.query_by_label("Line 1: Cliente has no field emial").is_some());
+    assert!(h.query_by_label("Line 1: busca needs texto").is_some());
+
+    // Com duas operações, vai a escolhida.
+    replace(&mut h, "GraphQL query", "query A { versao } mutation B { cancelarPedido(id: 1) { id } }");
+    h.run_steps(3);
+    click(&mut h, "Operation to send");
+    h.get_all_by_label("B").last().unwrap().click();
+    h.run_steps(3);
+    assert_eq!(active(&h).body.graphql_operation, "B");
+    click(&mut h, "Send");
+    wait(&mut h, "a resposta", |h| h.state().ws.history.first().is_some_and(|e| e.status == Some(200)));
+    let sent = requester::prepare::prepare(&h.state().ws, &active(&h)).unwrap();
+    assert!(format!("{:?}", sent.payload).contains(r#"\"operationName\":\"B\""#), "{:?}", sent.payload);
+
+    // Os tipos, e a busca no schema inteiro.
+    click(&mut h, "Types");
+    replace(&mut h, "Search the schema", "preco");
+    h.run_steps(3);
+    shot(&mut h, "gql-5-busca");
+    click(&mut h, "Produto.preco");
+    shot(&mut h, "gql-6-tipo");
+    h.state_mut().ws.settings.side_by_side = true;
+    h.run_steps(4);
+    click(&mut h, "Moeda");
+    assert!(h.query_by_label("USD").is_some());
+
+    // O schema fica guardado para a próxima vez que o app abrir.
+    h.state_mut().save_now();
+    let data = std::fs::read_dir(dir.0.join("schemas")).unwrap().count();
+    assert_eq!(data, 1);
+    drop(h);
+    let app = App::new(&dir.0).unwrap();
+    let mut h = Harness::builder().with_size([1240.0, 800.0]).build_state(|ctx, app: &mut App| app.ui(ctx), app);
+    h.run_steps(4);
+    click(&mut h, "Body (GraphQL)");
+    wait(&mut h, "o schema guardado", |h| h.query_by_label("Search the schema").is_some());
+
+    // Um servidor que não deixa ler o schema diz por quê.
+    replace(&mut h, "URL", "{{host}}/fechado");
+    h.run_steps(3);
+    click(&mut h, "Load schema");
+    wait(&mut h, "a recusa", |h| h.query_by_label_contains("introspection is disabled").is_some());
+    shot(&mut h, "gql-7-recusa");
+}
+
+#[test]
+fn response_beside_or_below() {
+    let (mut h, _dir) = start(Some(sample(1)));
+    click(&mut h, "Response beside the request");
+    assert!(h.state().ws.settings.side_by_side);
+    shot(&mut h, "lado-1");
+    h.set_size(egui::vec2(820.0, 520.0));
+    h.run_steps(4);
+    shot(&mut h, "lado-2-minimo");
+    click(&mut h, "Response below the request");
+    assert!(!h.state().ws.settings.side_by_side);
+}

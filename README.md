@@ -11,6 +11,7 @@ A native desktop API client, written in Rust with [egui](https://github.com/emil
 ## Features
 
 - **HTTP, GraphQL, SSE and WebSocket**, with JSON, XML, form, multipart and binary bodies.
+- **GraphQL explorer**: loads the schema by introspection, builds the query with clicks, and completes and checks it as you type.
 - **Folders and subfolders** with their own variables, auth and scripts, inherited by everything inside.
 - **Variables** (`{{name}}`) from environments, folders and globals, and **named parameters** (`/users/:id`).
 - **Value generators**: `{{$uuid}}`, `{{$presentDate}}`, `{{$futureDate(7d)}}`, `{{$randomInt(1, 6)}}` and more.

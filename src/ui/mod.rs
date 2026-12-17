@@ -3,6 +3,7 @@
 mod call;
 mod dialogs;
 mod docs;
+mod graphql;
 mod highlight;
 pub mod llm;
 mod request;
@@ -19,6 +20,7 @@ pub use llm::Carry;
 use crate::curl;
 use crate::engine::Engine;
 use crate::i18n::set_lang;
+use crate::graphql::Schema;
 use crate::interop::{self, Bundle, insomnia, postman};
 use crate::model::*;
 use crate::answers::Answer;
@@ -35,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-use widgets::{icon_button, pal, primary_button};
+use widgets::{icon_button, pal, primary_button, split_button};
 
 const SAVE_DELAY: Duration = Duration::from_millis(700);
 
@@ -113,6 +115,7 @@ pub(crate) enum Action {
     StopTests,
     /// Gera de novo os valores da prévia.
     RefreshPreview,
+    LoadSchema(Uuid),
 }
 
 enum FileEvent {
@@ -121,6 +124,8 @@ enum FileEvent {
     Downloaded(Result<interop::Imported, String>),
     Written(PathBuf, Result<(), String>),
     Picked(PickTarget, PathBuf),
+    /// Schema de um endereço, do servidor ou guardado.
+    Schema(String, Result<Schema, String>),
 }
 
 struct Toast {
@@ -156,6 +161,7 @@ pub struct App {
     lost_edits: bool,
     run: Option<suites::Run>,
     preview: Option<Preview>,
+    graphql: graphql::State,
 }
 
 impl App {
@@ -180,6 +186,7 @@ impl App {
             lost_edits: false,
             run: None,
             preview: None,
+            graphql: Default::default(),
         };
         set_lang(app.ws.settings.language);
         if let Some(notice) = loaded.notice {
@@ -301,6 +308,7 @@ impl App {
             };
             match event {
                 FileEvent::Import(_) => {}
+                FileEvent::Schema(address, result) => self.graphql.loaded(address, result),
                 FileEvent::Downloaded(result) => match result {
                     Ok(imported) => {
                         self.toast(imported.summary(), false);
@@ -462,26 +470,41 @@ impl App {
         let mut changed = false;
 
         let frame = egui::Frame::new().inner_margin(egui::Margin::same(12));
-        let total = ui.available_height();
-        egui::TopBottomPanel::bottom("resposta")
-            .resizable(true)
-            .default_height(total * 0.48)
-            .height_range(110.0..=(total - 190.0).max(120.0))
-            .frame(frame.fill(pal(ui).panel))
-            .show_inside(ui, |ui| {
-                // Sem isto o painel encolheria para caber em respostas curtas.
-                ui.set_min_size(ui.available_size());
-                match self.responses.get_mut(&id) {
-                    Some(state) => changed |= state.show(ui, &mut req, &scope, actions),
-                    None => response::idle(ui, req.protocol),
-                }
-            });
+        let total = ui.available_size();
+        let state = self.responses.get_mut(&id);
+        let response = |ui: &mut Ui| {
+            // Sem isto o painel encolheria para caber em respostas curtas.
+            ui.set_min_size(ui.available_size());
+            match state {
+                Some(state) => changed |= state.show(ui, &mut req, &scope, actions),
+                None => response::idle(ui, req.protocol),
+            }
+        };
+        let panel = frame.fill(pal(ui).panel);
+        if self.ws.settings.side_by_side {
+            egui::SidePanel::right("resposta-ao-lado")
+                .resizable(true)
+                .default_width(total.x * 0.45)
+                .width_range(220.0..=(total.x - 330.0).max(230.0))
+                .frame(panel)
+                .show_inside(ui, response);
+        } else {
+            egui::TopBottomPanel::bottom("resposta")
+                .resizable(true)
+                .default_height(total.y * 0.48)
+                .height_range(110.0..=(total.y - 190.0).max(120.0))
+                .frame(panel)
+                .show_inside(ui, response);
+        }
+        if req.body.mode == BodyMode::GraphQl {
+            self.recall_schema(ui.ctx(), &graphql::address(&req, &scope));
+        }
         egui::CentralPanel::default().frame(frame).show_inside(ui, |ui| {
             if self.request_tab == request::Tab::Preview {
                 self.refresh_preview(&req, &scope);
             }
             let preview = self.preview.as_ref().map(|p| (&p.call, p.problem.as_deref()));
-            changed |= request::show(ui, &mut req, &scope, &mut self.request_tab, busy, &inherited, preview, actions);
+            changed |= request::show(ui, &mut req, &scope, &mut self.request_tab, busy, &inherited, preview, &mut self.graphql, actions);
         });
         if changed {
             self.ws.edit(req);
@@ -562,7 +585,7 @@ impl App {
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 6, right: 6, top: 2, bottom: 0 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 // O botão de nova aba fica fora da rolagem, sempre à vista.
-                let width = ui.available_width() - 36.0;
+                let width = ui.available_width() - 68.0;
                 egui::ScrollArea::horizontal().id_salt("abas").max_width(width).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for id in self.ws.open_tabs.clone() {
@@ -608,6 +631,13 @@ impl App {
                 if icon_button(ui, "➕", &trf!("New tab ({})", "Nova aba ({})", keys!("T"))).clicked() {
                     actions.push(Action::NewTab);
                 }
+                let side = self.ws.settings.side_by_side;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if split_button(ui, side).clicked() {
+                        self.ws.settings.side_by_side = !side;
+                        self.touch();
+                    }
+                });
             });
         });
         self.revealed_tab = revealed;
@@ -1015,7 +1045,58 @@ impl App {
             }
             Action::StopTests => self.stop_run(),
             Action::RefreshPreview => self.preview = None,
+            Action::LoadSchema(id) => self.load_schema(ctx, id),
         }
+    }
+
+    /// O schema guardado da última vez, para as sugestões funcionarem sem outra busca.
+    fn recall_schema(&mut self, ctx: &egui::Context, address: &str) {
+        let Some(dir) = self.storage.path().parent() else { return };
+        let path = graphql::cache_path(dir, address);
+        if !self.graphql.first_seen(address) || !path.exists() {
+            return;
+        }
+        let (tx, ctx, address) = (self.files.0.clone(), ctx.clone(), address.to_owned());
+        self.engine.spawn(async move {
+            let saved = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            if let Some(Ok(schema)) = saved.map(|v| Schema::read(&v)) {
+                let _ = tx.send(FileEvent::Schema(address, Ok(schema)));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn load_schema(&mut self, ctx: &egui::Context, id: Uuid) {
+        let Some(request) = self.ws.current(id) else { return };
+        let address = graphql::address(request, &Scope::for_node(&self.ws, Some(id)));
+        let prepared = prepare(&self.ws, &graphql::introspection(request));
+        if !self.graphql.loading(&address) {
+            return;
+        }
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(e) => return self.graphql.loaded(address, Err(e)),
+        };
+        let path = self.storage.path().parent().map(|dir| graphql::cache_path(dir, &address));
+        let fetcher = self.engine.fetcher(&self.ws.settings);
+        let (tx, ctx) = (self.files.0.clone(), ctx.clone());
+        self.engine.spawn(async move {
+            let result = fetcher.get(prepared).await.and_then(|f| {
+                let found = serde_json::from_slice(&f.body).map_err(|_| trf!("the server answered {} without a schema", "o servidor respondeu {} sem um schema", f.head.status));
+                let schema = Schema::read(&found?)?;
+                // Guardar é só uma conveniência: se falhar, o schema ainda serve agora.
+                if let Some(path) = path
+                    && let Some(dir) = path.parent()
+                    && std::fs::create_dir_all(dir).is_ok()
+                {
+                    let _ = write_private(&path, &f.body);
+                }
+                Ok(schema)
+            });
+            let result = result.map_err(|e| trf!("Could not load the schema: {e}", "Não foi possível carregar o schema: {e}"));
+            let _ = tx.send(FileEvent::Schema(address, result));
+            ctx.request_repaint();
+        });
     }
 
     fn import_url(&mut self, ctx: &egui::Context, text: String) {

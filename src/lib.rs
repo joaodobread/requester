@@ -6,6 +6,7 @@ pub mod checks;
 pub mod curl;
 pub mod docs;
 pub mod engine;
+pub mod graphql;
 pub mod interop;
 pub mod jsonc;
 pub mod mcp;

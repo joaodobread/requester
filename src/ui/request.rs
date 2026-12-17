@@ -1,7 +1,7 @@
 use super::call::Call;
 use super::highlight::{Syntax, check_json, format_json};
 use super::widgets::{VarEdit, eye_button, hint, icon_button, kv_table, named, notes, pal, primary_button};
-use super::{Action, PickTarget};
+use super::{Action, PickTarget, graphql};
 use crate::answers::{Answer, CALL};
 use crate::checks::{self, Check, Kind, Op};
 use crate::curl;
@@ -74,6 +74,7 @@ pub fn show(
     busy: bool,
     inherited: &Inherited,
     preview: Option<(&Result<Call, String>, Option<&str>)>,
+    gql: &mut graphql::State,
     actions: &mut Vec<Action>,
 ) -> bool {
     let id = Id::new(("request", req.id));
@@ -104,7 +105,7 @@ pub fn show(
         *tab = Tab::Params;
     }
     let count = |list: &[KeyValue]| list.iter().filter(|p| p.enabled && !p.is_blank()).count();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let badge = |label: &str, n: usize| if n > 0 { format!("{label} ({n})") } else { label.to_owned() };
         let named = urlparts::path_param_names(&req.url).len();
         ui.selectable_value(tab, Tab::Params, badge(tr!("Params", "Parâmetros"), count(&req.params) + named));
@@ -132,6 +133,10 @@ pub fn show(
     });
     ui.separator();
 
+    if *tab == Tab::Body && req.body.mode == BodyMode::GraphQl {
+        // O explorador e o editor têm cada um a própria rolagem.
+        return changed | body(ui, id, req, scope, gql, actions);
+    }
     // Identidade por aba: cada uma mantém a própria rolagem.
     egui::ScrollArea::vertical().id_salt((id, *tab as u8)).auto_shrink([false, false]).show(ui, |ui| match tab {
         Tab::Params => changed |= params(ui, id, req, scope),
@@ -144,7 +149,7 @@ pub fn show(
                 ui.label(RichText::new(&inherited.auth).color(pal(ui).muted));
             }
         }
-        Tab::Body => changed |= body(ui, id, req, scope, actions),
+        Tab::Body => changed |= body(ui, id, req, scope, gql, actions),
         Tab::Scripts => {
             if let Some(note) = &inherited.scripts {
                 ui.label(RichText::new(note).small().color(pal(ui).muted));
@@ -529,7 +534,7 @@ pub fn auth_editor(ui: &mut Ui, id: Id, auth: &mut Auth, scope: &Scope) -> bool 
     changed
 }
 
-fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, actions: &mut Vec<Action>) -> bool {
+fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, gql: &mut graphql::State, actions: &mut Vec<Action>) -> bool {
     let p = pal(ui);
     let b = &mut req.body;
     let before = b.mode;
@@ -543,6 +548,9 @@ fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, actions: &mut Vec
                 }
             },
         );
+        if b.mode == BodyMode::GraphQl {
+            changed |= graphql::toolbar(ui, b, gql);
+        }
         if b.mode == BodyMode::Json {
             match check_json(&b.text, scope.bare) {
                 _ if b.text.trim().is_empty() => {}
@@ -580,18 +588,7 @@ fn body(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, actions: &mut Vec
         }
         BodyMode::Form => changed |= kv_table(ui, id.with("form"), &mut b.form, scope, (tr!("Field", "Campo"), tr!("Value", "Valor"))),
         BodyMode::Multipart => changed |= multipart(ui, id.with("multipart"), req.id, &mut b.multipart, scope, actions),
-        BodyMode::GraphQl => {
-            ui.label("Query");
-            changed |= VarEdit::code(&mut b.graphql_query, scope, id.with("gql"), Syntax::GraphQl, 8)
-                .label(tr!("GraphQL query", "Query GraphQL"))
-                .show(ui)
-                .changed();
-            ui.label(tr!("Variables (JSON)", "Variáveis (JSON)"));
-            changed |= VarEdit::code(&mut b.graphql_variables, scope, id.with("gqlv"), Syntax::Json, 4)
-                .label(tr!("GraphQL variables", "Variáveis GraphQL"))
-                .show(ui)
-                .changed();
-        }
+        BodyMode::GraphQl => changed |= graphql::show(ui, id, req, scope, gql, actions),
         BodyMode::Binary => {
             ui.horizontal(|ui| {
                 let width = ui.available_width() - 130.0;

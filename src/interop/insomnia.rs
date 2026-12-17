@@ -232,6 +232,7 @@ fn request(v: &Value, lost: &mut Lost) -> Request {
             out.body.mode = BodyMode::GraphQl;
             let doc: Value = serde_json::from_str(&content()).unwrap_or_default();
             out.body.graphql_query = template(&text(&doc["query"]), lost);
+            out.body.graphql_operation = text(&doc["operationName"]);
             out.body.graphql_variables = match &doc["variables"] {
                 Value::Object(o) => template(&serde_json::to_string_pretty(o).unwrap_or_default(), lost),
                 other => template(&text(other), lost),
@@ -516,6 +517,9 @@ impl Export<'_> {
                 if !variables.trim().is_empty() {
                     // Com variáveis fora de aspas ainda não é um JSON.
                     doc["variables"] = serde_json::from_str(&variables).unwrap_or(Value::String(variables));
+                }
+                if !b.graphql_operation.is_empty() {
+                    doc["operationName"] = b.graphql_operation.clone().into();
                 }
                 json!({"mimeType": "application/graphql", "text": doc.to_string()})
             }

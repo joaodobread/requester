@@ -267,6 +267,33 @@ pub fn url(text: &str, font: FontId, p: &Palette) -> LayoutJob {
     job(text, url_tokens(text, p), top, &[], font, p)
 }
 
+/// Sublinha trechos, que podem ser de uma versão anterior do texto.
+pub fn underline(job: &mut LayoutJob, spans: impl Iterator<Item = (Range<usize>, egui::Color32)>) {
+    for (span, color) in spans {
+        let mut out = Vec::with_capacity(job.sections.len() + 2);
+        for s in std::mem::take(&mut job.sections) {
+            let r = s.byte_range.clone();
+            let (a, b) = (span.start.clamp(r.start, r.end), span.end.clamp(r.start, r.end));
+            if a >= b || !job.text.is_char_boundary(a) || !job.text.is_char_boundary(b) {
+                out.push(s);
+                continue;
+            }
+            for (range, marked) in [(r.start..a, false), (a..b, true), (b..r.end, false)] {
+                if !range.is_empty() {
+                    let mut part = s.clone();
+                    part.leading_space = if range.start == r.start { s.leading_space } else { 0.0 };
+                    part.byte_range = range;
+                    if marked {
+                        part.format.underline = egui::Stroke::new(1.5_f32, color);
+                    }
+                    out.push(part);
+                }
+            }
+        }
+        job.sections = out;
+    }
+}
+
 /// Texto só para leitura que não muda: colorido uma vez por tema.
 pub struct Colored {
     text: String,

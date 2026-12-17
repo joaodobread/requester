@@ -142,6 +142,9 @@ pub struct Body {
     pub multipart: Vec<Part>,
     pub graphql_query: String,
     pub graphql_variables: String,
+    /// Operação enviada quando a query tem mais de uma.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub graphql_operation: String,
     pub file: String,
 }
 
@@ -344,6 +347,8 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub bare_generators: bool,
     pub dark: bool,
+    /// Resposta à direita da request, em vez de embaixo.
+    pub side_by_side: bool,
     pub language: Lang,
     /// Scripts de antes e depois do envio.
     pub run_scripts: bool,
@@ -363,6 +368,7 @@ impl Default for Settings {
             proxy: String::new(),
             bare_generators: true,
             dark: true,
+            side_by_side: false,
             language: Lang::default(),
             run_scripts: true,
             mcp: true,

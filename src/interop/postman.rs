@@ -263,6 +263,7 @@ fn body(b: &Value, out: &mut Request) {
             out.body.mode = BodyMode::GraphQl;
             out.body.graphql_query = text(&b["graphql"]["query"]);
             out.body.graphql_variables = text(&b["graphql"]["variables"]);
+            out.body.graphql_operation = text(&b["graphql"]["operationName"]);
         }
         _ => {}
     }
@@ -407,7 +408,11 @@ fn export_request(r: &Request) -> Value {
         }).collect::<Vec<_>>()}),
         BodyMode::Binary => json!({"mode": "file", "file": {"src": b.file}}),
         BodyMode::GraphQl => {
-            json!({"mode": "graphql", "graphql": {"query": b.graphql_query, "variables": b.graphql_variables}})
+            let mut v = json!({"mode": "graphql", "graphql": {"query": b.graphql_query, "variables": b.graphql_variables}});
+            if !b.graphql_operation.is_empty() {
+                v["graphql"]["operationName"] = b.graphql_operation.clone().into();
+            }
+            v
         }
     };
     if b.mode == BodyMode::Xml && !r.headers.iter().any(|h| h.key.eq_ignore_ascii_case("content-type")) {

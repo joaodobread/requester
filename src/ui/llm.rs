@@ -77,7 +77,8 @@ pub fn tools() -> Value {
                 "content": {"description": "json: an object or text with {{variables}}. xml, text: text"},
                 "fields": map("form, multipart: text fields"),
                 "query": {"type": "string", "description": "graphql"},
-                "variables": {"description": "graphql: an object or text"}
+                "variables": {"description": "graphql: an object or text"},
+                "operation": {"type": "string", "description": "graphql: which operation to run when the query has more than one"}
             }
         },
         "checks": {
@@ -707,7 +708,8 @@ fn describe(ws: &Workspace, id: Uuid) -> Value {
             let parts: Value = b.multipart.iter().map(|p| if p.is_file { json!({"name": p.key, "file": p.value}) } else { json!({"name": p.key, "value": p.value}) }).collect();
             json!({"type": "multipart", "fields": parts})
         }
-        BodyMode::GraphQl => json!({"type": "graphql", "query": b.graphql_query, "variables": b.graphql_variables}),
+        BodyMode::GraphQl if b.graphql_operation.is_empty() => json!({"type": "graphql", "query": b.graphql_query, "variables": b.graphql_variables}),
+        BodyMode::GraphQl => json!({"type": "graphql", "query": b.graphql_query, "variables": b.graphql_variables, "operation": b.graphql_operation}),
         BodyMode::Binary => json!({"type": "binary", "file": b.file}),
     };
     let mut out = json!({
@@ -939,6 +941,9 @@ fn fill(r: &mut Request, a: &Value) -> Result<(), String> {
         }
         if b.get("variables").is_some() {
             r.body.graphql_variables = content(&b["variables"]);
+        }
+        if let Some(name) = b["operation"].as_str() {
+            r.body.graphql_operation = name.to_owned();
         }
         if mode != BodyMode::None && a.get("method").is_none() && r.method == "GET" {
             r.method = "POST".into();

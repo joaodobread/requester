@@ -159,6 +159,18 @@ Em vez de um script, escreva `$response(Nome da request, $.campo)` em qualquer c
 - Cada ambiente tem as suas respostas: o token de um não vai para o outro. Elas ficam só na memória, até fechar o app.
 - Se o nome se repete, inclua a pasta: `$response(Admin/Login, $.token)`. Ao renomear a request, mude também onde ela é citada.
 
+## GraphQL
+
+Na aba Corpo de uma request GraphQL, **Carregar schema** busca o schema por introspecção, com a autenticação e os cabeçalhos da própria request.
+
+- **Explorador:** marque campos e argumentos para montar a query. As variáveis entram na query e no JSON de variáveis. Clicar em um tipo abre a página dele, e **Tipos** busca no schema inteiro.
+- **Editor:** sugere campos, argumentos, variáveis e valores enquanto você digita (`Ctrl+Espaço` abre a lista) e sublinha o que o servidor recusaria.
+- **Várias operações:** escolha ao lado de **Formatar** qual será enviada.
+
+O schema fica guardado em `schemas/`, na pasta de dados, e só é buscado de novo quando você pede (⟳). Servidores com a introspecção desligada não funcionam com o explorador, e subscriptions ainda não são enviadas.
+
+O botão no canto direito das abas põe a resposta ao lado ou embaixo da request.
+
 ## Conectar uma LLM (MCP)
 
 O Requester também é um servidor MCP: uma LLM pode ler, criar, alterar e enviar suas requests. No Claude Code:
@@ -215,6 +227,7 @@ OAuth 2 e gRPC. Ao importar, o app avisa o que ficou de fora.
 | `src/docs.rs`, `src/ui/docs.rs` | documentação, HTML e OpenAPI |
 | `src/jsonc.rs` | comentários no JSON |
 | `src/ui/call.rs` | a chamada completa |
+| `src/graphql/`, `src/ui/graphql.rs` | schema, leitura e edição da query; explorador e editor |
 | `src/mcp.rs`, `src/ui/llm.rs` | servidor MCP e as suas ferramentas |
 | `src/sync/` | sincronização: arquivos sem segredos, junção de mudanças e git |
 | `src/i18n.rs` | idiomas; os textos ficam no lugar de uso, com `tr!` e `trf!` |

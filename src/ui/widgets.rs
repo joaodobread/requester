@@ -3,6 +3,8 @@
 use super::highlight::{self, Syntax};
 use super::theme::{Palette, palette};
 use crate::answers::{self, Answer, CALL};
+use crate::graphql::Schema;
+use crate::graphql::query::{self, Problem};
 use crate::model::KeyValue;
 use crate::vars::{GENERATORS, Scope, Segment, parse};
 use egui::text::{CCursor, CCursorRange};
@@ -20,6 +22,15 @@ struct Suggest {
     start: usize,
     end: usize,
     dismissed: Option<String>,
+    /// Aberta com Ctrl+Espaço, onde ela não abriria sozinha.
+    asked: bool,
+}
+
+/// O que o editor sabe de uma query GraphQL.
+#[derive(Clone, Copy)]
+pub struct Assist<'a> {
+    pub schema: Option<&'a Schema>,
+    pub problems: &'a [Problem],
 }
 
 #[derive(Clone)]
@@ -39,19 +50,25 @@ pub struct VarEdit<'a> {
     pub rows: Option<usize>,
     pub width: f32,
     pub label: &'a str,
+    pub assist: Option<Assist<'a>>,
 }
 
 impl<'a> VarEdit<'a> {
     pub fn line(text: &'a mut String, scope: &'a Scope, id: Id, hint: &'a str) -> Self {
-        Self { text, scope, id, hint, syntax: Syntax::Plain, rows: None, width: f32::INFINITY, label: hint }
+        Self { text, scope, id, hint, syntax: Syntax::Plain, rows: None, width: f32::INFINITY, label: hint, assist: None }
     }
 
     pub fn code(text: &'a mut String, scope: &'a Scope, id: Id, syntax: Syntax, rows: usize) -> Self {
-        Self { text, scope, id, hint: "", syntax, rows: Some(rows), width: f32::INFINITY, label: tr!("Body", "Corpo") }
+        Self { text, scope, id, hint: "", syntax, rows: Some(rows), width: f32::INFINITY, label: tr!("Body", "Corpo"), assist: None }
     }
 
     pub fn syntax(mut self, syntax: Syntax) -> Self {
         self.syntax = syntax;
+        self
+    }
+
+    pub fn assist(mut self, assist: Assist<'a>) -> Self {
+        self.assist = Some(assist);
         self
     }
 
@@ -66,7 +83,7 @@ impl<'a> VarEdit<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let Self { text, scope, id, hint, syntax, rows, width, label } = self;
+        let Self { text, scope, id, hint, syntax, rows, width, label, assist } = self;
         let sid = id.with("sugestoes");
         let mut st: Suggest = ui.data(|d| d.get_temp(sid)).unwrap_or_default();
         let mut accept = None;
@@ -90,10 +107,18 @@ impl<'a> VarEdit<'a> {
             });
         }
 
+        if assist.is_some_and(|a| a.schema.is_some()) && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space)) {
+            (st.asked, st.dismissed) = (true, None);
+        }
+
         let dark = ui.visuals().dark_mode;
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             let mut job =
                 highlight::editor(ui.ctx(), highlight::Key { text: buf.as_str(), syntax, scope, dark, size: 13.0 });
+            if let Some(a) = assist {
+                let p = palette(dark);
+                highlight::underline(&mut job, a.problems.iter().map(|e| (e.span.clone(), if e.warning { p.orange } else { p.red })));
+            }
             job.wrap.max_width = if rows.is_some() { wrap } else { f32::INFINITY };
             ui.fonts_mut(|f| f.layout_job(job))
         };
@@ -122,7 +147,10 @@ impl<'a> VarEdit<'a> {
         {
             let cursor = byte_index(text, range.primary.index);
             let found = (range.primary == range.secondary && st.dismissed.as_deref() != Some(text.as_str()))
-                .then(|| suggestions(text, cursor, scope, syntax))
+                .then(|| {
+                    let field = || query_suggestions(text, cursor, assist?.schema?, st.asked);
+                    suggestions(text, cursor, scope, syntax).or_else(field)
+                })
                 .flatten();
             match found {
                 Some((start, items)) => {
@@ -133,7 +161,10 @@ impl<'a> VarEdit<'a> {
                     }
                     (st.items, st.start, st.end) = (items, start, cursor);
                 }
-                None => st.items.clear(),
+                None => {
+                    st.items.clear();
+                    st.asked = false;
+                }
             }
         }
 
@@ -186,13 +217,21 @@ impl<'a> VarEdit<'a> {
             state.store(ui.ctx(), id);
             ui.memory_mut(|m| m.request_focus(id));
             // `$response(` continua: depois do nome vem o campo.
-            let finished = item.insert.ends_with("}}") || item.insert.ends_with(')') || !item.insert.contains(CALL);
+            let finished = item.insert.ends_with("}}") || item.insert.ends_with(')') || !(item.insert.contains(CALL) || item.insert.ends_with(' '));
             st = Suggest { dismissed: finished.then(|| text.clone()), ..Default::default() };
             ui.ctx().request_repaint();
             response.mark_changed();
         }
         ui.data_mut(|d| d.insert_temp(sid, st));
 
+        if let Some(pos) = response.hover_pos()
+            && let Some(a) = assist
+        {
+            let at = byte_index(text, out.galley.cursor_from_pos(pos - out.galley_pos).index);
+            if let Some(e) = a.problems.iter().find(|e| e.span.contains(&at)) {
+                return response.on_hover_text_at_pointer(&e.text);
+            }
+        }
         if response.hovered() && !response.has_focus() && syntax != Syntax::Js {
             let bare = scope.bare && syntax != Syntax::GraphQl;
             let names: Vec<String> = parse(text, bare)
@@ -236,6 +275,15 @@ fn describe(ui: &mut Ui, inner: &str, scope: &Scope) {
 
 fn byte_index(text: &str, chars: usize) -> usize {
     text.char_indices().nth(chars).map_or(text.len(), |(i, _)| i)
+}
+
+fn query_suggestions(text: &str, cursor: usize, schema: &Schema, asked: bool) -> Option<(usize, Vec<Suggestion>)> {
+    if !asked && !query::eager(text, cursor) {
+        return None;
+    }
+    let (start, items) = query::complete(text, cursor, schema)?;
+    // Há servidores com milhares de campos na raiz.
+    Some((start, items.into_iter().take(100).map(|i| Suggestion { insert: i.insert, label: i.label, detail: i.detail }).collect()))
 }
 
 /// Sugestões para o que está sendo digitado antes do cursor.
@@ -406,6 +454,22 @@ pub fn named(r: &Response, label: &str) {
 pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
     let r = ui.add(egui::Button::new(icon).frame(false).min_size(vec2(26.0, 26.0))).on_hover_text(tip);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    r
+}
+
+/// Alterna entre a resposta embaixo e ao lado. O desenho mostra como vai ficar.
+pub fn split_button(ui: &mut Ui, side: bool) -> Response {
+    let tip = if side { tr!("Response below the request", "Resposta embaixo da request") } else { tr!("Response beside the request", "Resposta ao lado da request") };
+    let r = ui.add(egui::Button::new("").frame(false).min_size(vec2(26.0, 26.0))).on_hover_text(tip);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    let stroke = egui::Stroke::new(1.5_f32, if r.hovered() { pal(ui).text } else { pal(ui).muted });
+    let rect = egui::Rect::from_center_size(r.rect.center(), vec2(16.0, 13.0));
+    ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Middle);
+    if side {
+        ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+    } else {
+        ui.painter().vline(rect.center().x, rect.y_range(), stroke);
+    }
     r
 }
 

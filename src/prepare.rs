@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use uuid::Uuid;
 use crate::model::*;
+use crate::graphql;
 use crate::jsonc;
 use crate::urlparts;
 use crate::vars::{Problems, Scope, Segment, parse};
@@ -135,7 +136,12 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
             ),
             BodyMode::GraphQl => {
                 let mut doc = serde_json::Map::new();
-                doc.insert("query".into(), scope.resolve_braces(&body.graphql_query, lenient).into());
+                let query = scope.resolve_braces(&body.graphql_query, lenient);
+                let operation = graphql::query::parse(&query).operation_name(&body.graphql_operation);
+                doc.insert("query".into(), query.into());
+                if let Some(name) = operation {
+                    doc.insert("operationName".into(), name.into());
+                }
                 let variables = scope.resolve(&jsonc::strip(&body.graphql_variables), strict);
                 if !variables.trim().is_empty() && strict.is_empty() {
                     let value: serde_json::Value = serde_json::from_str(&variables)
