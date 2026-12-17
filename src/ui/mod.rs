@@ -1,21 +1,25 @@
 //! Interface. Cada painel devolve `Action`s, aplicadas depois de desenhar o quadro.
 
+mod call;
 mod dialogs;
+mod docs;
 mod highlight;
 pub mod llm;
 mod request;
 mod response;
 mod sidebar;
+mod suites;
 mod sync;
 mod theme;
 mod widgets;
 
 use crate::mcp::lock;
+use call::Call;
 pub use llm::Carry;
 use crate::curl;
 use crate::engine::Engine;
 use crate::i18n::set_lang;
-use crate::interop::{self, Bundle, postman};
+use crate::interop::{self, Bundle, insomnia, postman};
 use crate::model::*;
 use crate::answers::Answer;
 use crate::prepare::{Payload, Prepared, needs, prepare, prepare_with};
@@ -81,6 +85,12 @@ pub(crate) enum Action {
     ReplaceFromCurl(Uuid, String),
     ExportBundle(Option<Uuid>),
     ExportPostman(Option<Uuid>),
+    ExportInsomnia(Option<Uuid>),
+    OpenDocs(Option<Uuid>),
+    ExportDocs { html: bool },
+    /// Guarda a última resposta de cada uma como exemplo.
+    KeepExamples(Vec<Uuid>),
+    RemoveExample(Uuid, String),
     ExportEnvironment(Uuid),
     PickFile(PickTarget),
     SaveBody(Uuid),
@@ -94,6 +104,15 @@ pub(crate) enum Action {
     ClearHistory,
     Restore(usize),
     Toast(String),
+    NewSuite,
+    OpenSuite(Uuid),
+    DeleteSuite(Uuid),
+    /// Guarda como suíte os testes de uma pasta.
+    SuiteFrom(Uuid),
+    RunTests(Uuid),
+    StopTests,
+    /// Gera de novo os valores da prévia.
+    RefreshPreview,
 }
 
 enum FileEvent {
@@ -108,6 +127,12 @@ struct Toast {
     text: String,
     error: bool,
     until: Instant,
+}
+
+struct Preview {
+    key: (Request, Auth, HashMap<String, (String, String)>, Option<Instant>),
+    call: Result<Call, String>,
+    problem: Option<String>,
 }
 
 pub struct App {
@@ -129,6 +154,8 @@ pub struct App {
     sync: sync::State,
     /// Algo mudou aqui sem poder ser gravado.
     lost_edits: bool,
+    run: Option<suites::Run>,
+    preview: Option<Preview>,
 }
 
 impl App {
@@ -151,6 +178,8 @@ impl App {
             last_folder: None,
             sync: Default::default(),
             lost_edits: false,
+            run: None,
+            preview: None,
         };
         set_lang(app.ws.settings.language);
         if let Some(notice) = loaded.notice {
@@ -226,7 +255,7 @@ impl App {
         let center = egui::Frame::new().fill(p.bg);
         egui::CentralPanel::default().frame(center).show(ctx, |ui| self.center(ui, &mut actions));
 
-        if dialogs::show(ctx, &mut self.dialog, &mut self.ws, &self.sync, &mut actions) {
+        if dialogs::show(ctx, &mut self.dialog, &mut self.ws, &self.sync, self.run.as_ref(), &mut actions) {
             self.touch();
         }
         self.show_toasts(ctx);
@@ -257,12 +286,14 @@ impl App {
                     if let Some((env, answer)) = self.responses.get(&id).and_then(|s| Some((s.session.environment(), s.response_data()?.1))) {
                         self.ws.answers.insert((id, env), Arc::new(Answer::new(answer.code, answer.headers, answer.body)));
                     }
+                    self.run_checks(id);
                     self.start_post_script(ctx, id);
                 }
                 Progress::Scripted(phase, outcome) => self.script_done(ctx, id, phase, outcome),
             }
         }
         self.resume_waiting(ctx);
+        self.advance_run(ctx);
         while let Ok(event) = self.files.1.try_recv() {
             let event = match event {
                 FileEvent::Import(text) => FileEvent::Downloaded(text.and_then(|t| interop::import(&t))),
@@ -357,7 +388,7 @@ impl App {
                 if ui.button(tr!("Swagger/OpenAPI from a URL…", "Swagger/OpenAPI de uma URL…")).clicked() {
                     actions.push(Action::AskImportUrl);
                 }
-                if ui.add(egui::Button::new(tr!("cURL command…", "Comando cURL…")).shortcut_text("Ctrl+I")).clicked() {
+                if ui.add(egui::Button::new(tr!("cURL command…", "Comando cURL…")).shortcut_text(keys!("I"))).clicked() {
                     actions.push(Action::ImportCurl);
                 }
             });
@@ -367,6 +398,9 @@ impl App {
                 }
                 if ui.button(tr!("Requests, Postman format…", "Requests, formato Postman…")).clicked() {
                     actions.push(Action::ExportPostman(None));
+                }
+                if ui.button(tr!("Requests and environments, Insomnia format…", "Requests e ambientes, formato Insomnia…")).clicked() {
+                    actions.push(Action::ExportInsomnia(None));
                 }
                 let env = self.ws.active_environment().map(|e| e.id);
                 if ui.add_enabled(env.is_some(), egui::Button::new(tr!("Active environment, Postman format…", "Ambiente ativo, formato Postman…"))).clicked() {
@@ -388,10 +422,13 @@ impl App {
                 if sync::button(ui, &self.ws, &self.sync) {
                     actions.push(Action::AskSync);
                 }
+                if ui.button(tr!("Docs", "Docs")).on_hover_text(tr!("Documentation made from the requests and their responses", "Documentação feita a partir das requests e das respostas")).clicked() {
+                    actions.push(Action::OpenDocs(None));
+                }
                 if ui.button(tr!("$ Generators", "$ Geradores")).on_hover_text(tr!("Dynamic values, such as $uuid and $futureDate", "Valores dinâmicos, como $uuid e $futureDate")).clicked() {
                     actions.push(Action::Variables);
                 }
-                if ui.button(tr!("Environments", "Ambientes")).on_hover_text(tr!("Edit variables (Ctrl+E)", "Editar variáveis (Ctrl+E)")).clicked() {
+                if ui.button(tr!("Environments", "Ambientes")).on_hover_text(trf!("Edit variables ({})", "Editar variáveis ({})", keys!("E"))).clicked() {
                     actions.push(Action::Environments);
                 }
                 let current = self.ws.active_environment().map_or(tr!("No environment", "Sem ambiente").to_owned(), |e| e.name.clone());
@@ -440,12 +477,54 @@ impl App {
                 }
             });
         egui::CentralPanel::default().frame(frame).show_inside(ui, |ui| {
-            changed |= request::show(ui, &mut req, &scope, &mut self.request_tab, busy, &inherited, actions);
+            if self.request_tab == request::Tab::Preview {
+                self.refresh_preview(&req, &scope);
+            }
+            let preview = self.preview.as_ref().map(|p| (&p.call, p.problem.as_deref()));
+            changed |= request::show(ui, &mut req, &scope, &mut self.request_tab, busy, &inherited, preview, actions);
         });
         if changed {
             self.ws.edit(req);
             self.touch();
         }
+    }
+
+    /// A request salva e o rascunho, se houver.
+    fn each_version(&mut self, id: Uuid, mut change: impl FnMut(&mut Request)) {
+        if let Some(r) = self.ws.request_mut(id) {
+            change(r);
+        }
+        if let Some(r) = self.ws.drafts.get_mut(&id) {
+            change(r);
+        }
+    }
+
+    fn examples_changed(&mut self) {
+        if let Dialog::Docs(view) = &mut self.dialog {
+            view.refresh(&self.ws);
+        }
+        self.touch();
+    }
+
+    /// Uma pasta com o que exportar: ela mesma, uma request só, ou tudo.
+    fn folder_of(&self, id: Option<Uuid>) -> Folder {
+        match id.and_then(|id| self.ws.node(id)) {
+            Some(Node::Folder(f)) => f.clone(),
+            Some(Node::Request(r)) => Folder { name: r.name.clone(), items: vec![Node::Request(r.clone())], ..Default::default() },
+            None => Folder { name: "Requester".into(), items: self.ws.items.clone(), ..Default::default() },
+        }
+    }
+
+    /// Só refaz quando algo muda: senão os valores gerados trocariam a cada quadro.
+    fn refresh_preview(&mut self, req: &Request, scope: &Scope) {
+        let auth = self.ws.effective_auth(req);
+        let key = (req.clone(), auth, scope.vars.clone(), scope.answers.values().map(|a| a.at).max());
+        if self.preview.as_ref().is_some_and(|p| p.key == key) {
+            return;
+        }
+        let (result, problem) = crate::prepare::preview(scope, req, &key.1);
+        let call = result.map(|p| Call::new(&p, self.engine.automatic(&p, &self.ws.settings)));
+        self.preview = Some(Preview { key, call, problem });
     }
 
     fn tab_menu(&self, ui: &mut Ui, id: Uuid, actions: &mut Vec<Action>) {
@@ -462,11 +541,11 @@ impl App {
                 actions.push(action);
             }
         };
-        item(ui, self.ws.drafts.contains_key(&id), tr!("Save", "Salvar"), "Ctrl+S", Action::Save(id));
+        item(ui, self.ws.drafts.contains_key(&id), tr!("Save", "Salvar"), keys!("S"), Action::Save(id));
         let can_discard = unsaved && self.ws.request(id).is_some();
         item(ui, can_discard, tr!("Discard changes", "Descartar alterações"), "", Action::Discard(id));
         ui.separator();
-        item(ui, true, tr!("Close", "Fechar"), "Ctrl+W", Action::Close(vec![id]));
+        item(ui, true, tr!("Close", "Fechar"), keys!("W"), Action::Close(vec![id]));
         item(ui, unsaved, tr!("Close without saving", "Fechar sem salvar"), "", Action::CloseWithoutSaving(vec![id]));
         item(ui, !others.is_empty(), tr!("Close others", "Fechar outras"), "", Action::Close(others));
         item(ui, !right.is_empty(), tr!("Close tabs to the right", "Fechar as da direita"), "", Action::Close(right));
@@ -504,7 +583,7 @@ impl App {
                                     if self.ws.unsaved(id) {
                                         ui.label(RichText::new("•").size(20.0).color(p.accent));
                                     }
-                                    if icon_button(ui, "✖", tr!("Close tab (Ctrl+W)", "Fechar aba (Ctrl+W)")).clicked() {
+                                    if icon_button(ui, "✖", &trf!("Close tab ({})", "Fechar aba ({})", keys!("W"))).clicked() {
                                         actions.push(Action::Close(vec![id]));
                                     }
                                 });
@@ -526,7 +605,7 @@ impl App {
                         }
                     }
                 });
-                if icon_button(ui, "➕", tr!("New tab (Ctrl+T)", "Nova aba (Ctrl+T)")).clicked() {
+                if icon_button(ui, "➕", &trf!("New tab ({})", "Nova aba ({})", keys!("T"))).clicked() {
                     actions.push(Action::NewTab);
                 }
             });
@@ -567,7 +646,7 @@ impl App {
             .show(ctx, |ui| {
                 for (i, t) in self.toasts.iter().enumerate() {
                     egui::Frame::popup(ui.style())
-                        .stroke(egui::Stroke::new(1.0, if t.error { p.red } else { p.green }))
+                        .stroke(egui::Stroke::new(1.0_f32, if t.error { p.red } else { p.green }))
                         .show(ui, |ui| {
                             ui.set_max_width(420.0);
                             if ui.add(egui::Label::new(&t.text).wrap().sense(egui::Sense::click())).clicked() {
@@ -730,6 +809,9 @@ impl App {
             Action::AskDelete(id) => self.dialog = Dialog::Delete(id),
             Action::Delete(id) => {
                 if let Some(node) = self.ws.remove(id) {
+                    let mut gone = vec![];
+                    node.ids(&mut gone);
+                    self.ws.suites.iter_mut().for_each(|s| s.steps.retain(|id| !gone.contains(id)));
                     let mut ids = vec![];
                     node.request_ids(&mut ids);
                     for id in ids {
@@ -791,7 +873,9 @@ impl App {
                         let name = if DEFAULT_NAMES.contains(&r.name.as_str()) { parsed.request.name.clone() } else { r.name.clone() };
                         let description = std::mem::take(&mut r.description);
                         let scripts = std::mem::take(&mut r.scripts);
-                        self.ws.edit(Request { id, name, description, scripts, ..parsed.request });
+                        let checks = std::mem::take(&mut r.checks);
+                        let examples = std::mem::take(&mut r.examples);
+                        self.ws.edit(Request { id, name, description, scripts, checks, examples, ..parsed.request });
                         self.toast(tr!("Request filled in from the cURL", "Request preenchida a partir do cURL"), false);
                         self.touch();
                     }
@@ -802,7 +886,8 @@ impl App {
                 Err(e) => self.toast(trf!("Invalid cURL: {e}", "cURL inválido: {e}"), true),
             },
             Action::ExportBundle(None) => {
-                let b = Bundle::new(self.ws.items.clone(), self.ws.environments.clone(), self.ws.globals.clone());
+                let mut b = Bundle::new(self.ws.items.clone(), self.ws.environments.clone(), self.ws.globals.clone());
+                b.suites = self.ws.suites.clone();
                 self.save_json(ctx, "requester.json".into(), &b);
             }
             Action::ExportBundle(Some(id)) => {
@@ -812,15 +897,55 @@ impl App {
                 }
             }
             Action::ExportPostman(id) => {
-                let folder = match id.and_then(|id| self.ws.node(id)) {
-                    Some(Node::Folder(f)) => f.clone(),
-                    Some(Node::Request(r)) => {
-                        Folder { name: r.name.clone(), items: vec![Node::Request(r.clone())], ..Default::default() }
-                    }
-                    None => Folder { name: "Requester".into(), items: self.ws.items.clone(), ..Default::default() },
-                };
+                let folder = self.folder_of(id);
                 let name = format!("{}.postman_collection.json", file_name(&folder.name));
                 self.save_json(ctx, name, &postman::export_collection(&folder));
+            }
+            Action::ExportInsomnia(id) => {
+                let folder = self.folder_of(id);
+                let scope = Scope::for_node(&self.ws, id);
+                let (globals, environments): (&[KeyValue], &[Environment]) = if id.is_none() { (&self.ws.globals, &self.ws.environments) } else { (&[], &[]) };
+                let (file, warnings) = insomnia::export(&folder, globals, environments, &scope);
+                for w in warnings {
+                    self.toast(w, true);
+                }
+                self.save_json(ctx, format!("{}.insomnia.json", file_name(&folder.name)), &file);
+            }
+            Action::OpenDocs(id) => self.dialog = Dialog::Docs(Box::new(docs::View::new(&self.ws, id))),
+            Action::ExportDocs { html } => {
+                let Dialog::Docs(view) = &self.dialog else { return };
+                let docs = view.docs();
+                let name = file_name(&docs.title);
+                if html {
+                    let page = crate::docs::html(docs);
+                    self.save_file(ctx, format!("{name}.html"), page.into_bytes());
+                } else {
+                    let (spec, warnings) = crate::docs::openapi(docs);
+                    for w in warnings {
+                        self.toast(w, true);
+                    }
+                    self.save_json(ctx, format!("{name}.openapi.json"), &spec);
+                }
+            }
+            Action::KeepExamples(ids) => {
+                let mut kept = 0;
+                for id in ids {
+                    let mut answers: Vec<_> = self.ws.answers.iter().filter(|((r, _), _)| *r == id).map(|(_, a)| a.clone()).collect();
+                    answers.sort_by_key(|a| a.at);
+                    // Não passa pelo rascunho: guardar já é salvar.
+                    for a in answers {
+                        let example = crate::docs::Example::new(&a);
+                        self.each_version(id, |r| example.clone().save(r));
+                        kept += 1;
+                    }
+                }
+                let text = if kept == 1 { tr!("Example kept for the documentation", "Exemplo guardado para a documentação").to_owned() } else { trf!("{kept} examples kept", "{kept} exemplos guardados") };
+                self.toast(text, false);
+                self.examples_changed();
+            }
+            Action::RemoveExample(id, key) => {
+                self.each_version(id, |r| r.examples.retain(|e| e.key != key));
+                self.examples_changed();
             }
             Action::ExportEnvironment(id) => {
                 if let Some(env) = self.ws.environments.iter().find(|e| e.id == id).cloned() {
@@ -860,6 +985,36 @@ impl App {
             }
             Action::Restore(i) => self.restore(i),
             Action::Toast(t) => self.toast(t, false),
+            Action::NewSuite => {
+                let suite = Suite::default();
+                self.dialog = Dialog::suite(suite.id);
+                self.ws.suites.push(suite);
+                self.touch();
+            }
+            Action::OpenSuite(id) => self.dialog = Dialog::suite(id),
+            Action::DeleteSuite(id) => {
+                self.ws.suites.retain(|s| s.id != id);
+                self.touch();
+            }
+            Action::SuiteFrom(folder) => {
+                let Some(name) = self.ws.node(folder).map(|n| n.name().to_owned()) else { return };
+                let suite = Suite { name, steps: vec![folder], ..Default::default() };
+                if let Some(run) = self.run.as_mut().filter(|r| r.source == folder) {
+                    run.source = suite.id;
+                }
+                self.dialog = Dialog::suite(suite.id);
+                self.ws.suites.push(suite);
+                self.touch();
+            }
+            Action::RunTests(id) => {
+                self.dialog = Dialog::suite(id);
+                if let Err(e) = self.start_run(id, self.ws.active_env) {
+                    self.toast(e, true);
+                }
+                ctx.request_repaint();
+            }
+            Action::StopTests => self.stop_run(),
+            Action::RefreshPreview => self.preview = None,
         }
     }
 
@@ -921,6 +1076,30 @@ impl App {
         self.insert_request(parent, request);
     }
 
+    /// Com outro ambiente no lugar do escolhido na tela.
+    fn within<T>(&mut self, env: Option<Uuid>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let chosen = std::mem::replace(&mut self.ws.active_env, env);
+        let out = f(self);
+        self.ws.active_env = chosen;
+        out
+    }
+
+    fn session_env(&self, id: Uuid) -> Option<Uuid> {
+        self.responses.get(&id).map_or(self.ws.active_env, |s| s.session.environment())
+    }
+
+    fn run_checks(&mut self, id: Uuid) {
+        let tests = self.within(self.session_env(id), |app| {
+            let state = app.responses.get(&id)?;
+            let (_, data, _) = state.response_data()?;
+            let answer = Answer::new(data.code, data.headers, data.body);
+            Some(crate::checks::run(&state.request().checks, &answer, data.elapsed, &state.session.scope(&app.ws, id)))
+        });
+        if let (Some(tests), Some(state)) = (tests, self.responses.get_mut(&id)) {
+            state.add_tests(tests);
+        }
+    }
+
     fn send(&mut self, ctx: &egui::Context, id: Uuid) {
         let Some(request) = self.ws.current(id).cloned() else { return };
         if let Some(state) = self.responses.get_mut(&id).filter(|s| s.busy()) {
@@ -953,6 +1132,11 @@ impl App {
 
     /// Resolve as variáveis e manda para a rede. `request` pode ter sido alterada por um script.
     fn launch(&mut self, ctx: &egui::Context, id: Uuid, request: Request) {
+        // O ambiente é o de quando a pessoa enviou, mesmo que ela já tenha trocado.
+        self.within(self.session_env(id), |app| app.launch_now(ctx, id, request));
+    }
+
+    fn launch_now(&mut self, ctx: &egui::Context, id: Uuid, request: Request) {
         let Some(state) = self.responses.get_mut(&id) else { return };
         let mut scope = state.session.scope(&self.ws, id);
         scope.sending = Some(state.asked);
@@ -963,12 +1147,12 @@ impl App {
         }
         match prepare_with(&scope, &request, &auth) {
             Ok(prepared) => {
-                let curl = curl::generate(&prepared);
+                let call = Call::new(&prepared, self.engine.automatic(&prepared, &self.ws.settings));
                 let warning = prepared.warning.clone();
                 let sent = as_sent(&request, &prepared);
                 let ctx = ctx.clone();
                 let job = self.engine.send(prepared, &self.ws.settings, Arc::new(move || ctx.request_repaint()));
-                state.launch(job, curl, warning, sent);
+                state.launch(job, call, warning, sent);
             }
             Err(e) => state.fail(e),
         }
@@ -1038,6 +1222,8 @@ impl App {
                     name: original.name.clone(),
                     protocol: original.protocol,
                     description: original.description.clone(),
+                    checks: original.checks.clone(),
+                    examples: original.examples.clone(),
                     ..r
                 },
                 None => original.clone(),
@@ -1050,6 +1236,10 @@ impl App {
     }
 
     fn start_post_script(&mut self, ctx: &egui::Context, id: Uuid) {
+        self.within(self.session_env(id), |app| app.post_script_now(ctx, id));
+    }
+
+    fn post_script_now(&mut self, ctx: &egui::Context, id: Uuid) {
         let Some(state) = self.responses.get(&id) else { return };
         let sources = script::sources(&self.ws, state.request(), Phase::Post);
         if sources.is_empty() {

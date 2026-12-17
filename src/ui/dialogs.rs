@@ -1,5 +1,5 @@
 use super::widgets::{hint, icon_button, notes, pal, primary_button, variable_table};
-use super::{Action, request, sync};
+use super::{Action, docs, request, suites, sync};
 use crate::curl;
 use crate::i18n::Lang;
 use crate::model::*;
@@ -21,16 +21,23 @@ pub enum Dialog {
     Generators,
     Settings,
     Sync(sync::Form),
+    /// Suíte, ou pasta cujos testes rodam. O texto filtra o que adicionar.
+    Tests(Uuid, String),
+    Docs(Box<docs::View>),
 }
 
 impl Dialog {
+    pub fn suite(id: Uuid) -> Self {
+        Dialog::Tests(id, String::new())
+    }
+
     pub fn curl() -> Self {
         Dialog::Curl { text: String::new(), focus: true }
     }
 }
 
 /// Devolve `true` se os dados mudaram.
-pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync::State, actions: &mut Vec<Action>) -> bool {
+pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync::State, run: Option<&suites::Run>, actions: &mut Vec<Action>) -> bool {
     if matches!(dialog, Dialog::None) {
         return false;
     }
@@ -52,6 +59,8 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync:
         }
         Dialog::Generators => generators(ui, actions, &mut close),
         Dialog::Sync(form) => changed = sync::dialog(ui, ws, sync, form, actions, &mut close),
+        Dialog::Tests(id, search) => changed = suites::dialog(ui, ws, *id, search, run, actions, &mut close),
+        Dialog::Docs(view) => docs::dialog(ui, view, actions, &mut close),
         Dialog::Settings => changed = settings(ui, &mut ws.settings, actions, &mut close),
     });
     if close || response.should_close() {
@@ -472,7 +481,7 @@ fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mu
         let program = program();
         ui.horizontal(|ui| {
             ui.label(tr!("To connect:", "Para conectar:"));
-            let word = if program.contains([' ', '\'', '"']) { format!("'{}'", program.replace('\'', "'\\''")) } else { program.clone() };
+            let word = if cfg!(windows) { format!("\"{program}\"") } else if program.contains([' ', '\'', '"']) { format!("'{}'", program.replace('\'', "'\\''")) } else { program.clone() };
             let command = format!("claude mcp add --scope user requester -- {word} mcp");
             if ui.button(tr!("Copy Claude Code command", "Copiar comando do Claude Code")).on_hover_text(&command).clicked() {
                 ui.ctx().copy_text(command);

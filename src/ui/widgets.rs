@@ -321,9 +321,16 @@ fn response_suggestions(line: &str, scope: &Scope) -> Option<(usize, Vec<Suggest
     let answer = scope.find_request(answers::unquote(args[0])).ok().and_then(|id| scope.answer(id));
     let mut fields = answer.map(Answer::paths).unwrap_or_default();
     let mut items = vec![];
-    if fields.is_empty() && needle.is_empty() {
-        let detail = tr!("A JSON field. Send that request once to see them here", "Um campo do JSON. Envie essa request uma vez para vê-los aqui");
-        items.push(Suggestion { insert: format!("{open}{CALL}{}, $.", args[0]), label: "$.".into(), detail: detail.into() });
+    if fields.is_empty() {
+        let found = scope.find_request(answers::unquote(args[0]));
+        let typed = args[1].trim();
+        let detail = match (found, answer) {
+            (Err(e), _) => e,
+            (Ok(_), None) => tr!("Send that request once to see its fields here", "Envie essa request uma vez para ver os campos dela aqui").into(),
+            (Ok(_), Some(_)) => tr!("The last response is not JSON", "A última resposta não é JSON").into(),
+        };
+        let typed = if typed.is_empty() { "$." } else { typed };
+        items.push(Suggestion { insert: format!("{open}{CALL}{}, {typed}", args[0]), label: typed.into(), detail });
     }
     fields.push(("status".into(), answer.map(|a| a.status.to_string()).unwrap_or_default()));
     for (k, v) in answer.map(|a| a.headers.as_slice()).unwrap_or_default() {
@@ -408,7 +415,7 @@ pub fn eye_button(ui: &mut Ui, visible: bool) -> Response {
     let r = ui.add(egui::Button::new("").frame(false).min_size(vec2(26.0, 26.0))).on_hover_text(tip);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     let color = if r.hovered() { pal(ui).text } else { pal(ui).muted };
-    let stroke = egui::Stroke::new(1.5, color);
+    let stroke = egui::Stroke::new(1.5_f32, color);
     let c = r.rect.center();
     let lid = |side: f32| (-8..=8).map(move |x| x as f32).map(move |x| c + vec2(x, side * 5.0 * (1.0 - (x / 8.0).powi(2))));
     let outline = lid(-1.0).chain(lid(1.0).rev().skip(1).take(15)).collect();
@@ -417,7 +424,7 @@ pub fn eye_button(ui: &mut Ui, visible: bool) -> Response {
     if !visible {
         let reach = vec2(7.0, -7.0);
         // A faixa da cor do fundo separa o risco do desenho.
-        ui.painter().line_segment([c - reach, c + reach], egui::Stroke::new(5.0, pal(ui).bg));
+        ui.painter().line_segment([c - reach, c + reach], egui::Stroke::new(5.0_f32, pal(ui).bg));
         ui.painter().line_segment([c - reach, c + reach], stroke);
     }
     r
@@ -458,7 +465,7 @@ pub fn notes(ui: &mut Ui, id: Id, text: &mut String, default: Option<f32>, tip: 
     let color = if grip.hovered() || grip.dragged() { pal(ui).accent } else { pal(ui).muted };
     for dy in [-2.0, 2.0] {
         let c = rect.center();
-        ui.painter().hline(c.x - 14.0..=c.x + 14.0, c.y + dy, egui::Stroke::new(1.5, color));
+        ui.painter().hline(c.x - 14.0..=c.x + 14.0, c.y + dy, egui::Stroke::new(1.5_f32, color));
     }
     changed
 }

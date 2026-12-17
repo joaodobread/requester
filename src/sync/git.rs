@@ -37,6 +37,12 @@ fn github(url: &str) -> Option<&str> {
 impl Repo {
     fn command(&self) -> Command {
         let mut c = Command::new("git");
+        // Sem isto, cada comando pisca uma janela preta.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+        // Um app aberto pelo Finder não recebe o PATH do terminal, onde está o `gh`.
+        #[cfg(target_os = "macos")]
+        c.env("PATH", format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default()));
         for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
             c.env_remove(var);
         }
@@ -108,7 +114,7 @@ impl Repo {
         for line in tree.split(|b| *b == 0).filter(|l| !l.is_empty()) {
             let line = String::from_utf8_lossy(line);
             let Some((meta, path)) = line.split_once('\t') else { continue };
-            let ours = ["requests/", "folders/", "environments/"].iter().any(|p| path.starts_with(p)) || !path.contains('/');
+            let ours = ["requests/", "folders/", "environments/", "suites/"].iter().any(|p| path.starts_with(p)) || !path.contains('/');
             if let ([_, "blob", oid], true) = (&meta.split(' ').collect::<Vec<_>>()[..], ours && path.ends_with(".json")) {
                 entries.push((oid.to_string(), path.to_owned()));
             }

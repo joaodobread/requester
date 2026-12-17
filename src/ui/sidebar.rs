@@ -12,7 +12,15 @@ const INDENT: f32 = 14.0;
 pub struct State {
     search: String,
     renaming: Option<Rename>,
-    history: bool,
+    view: View,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum View {
+    #[default]
+    Requests,
+    Tests,
+    History,
 }
 
 struct Rename {
@@ -116,24 +124,43 @@ pub fn new_menu(ui: &mut Ui, parent: Option<Uuid>, actions: &mut Vec<Action>) {
 
 pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut State, actions: &mut Vec<Action>) -> bool {
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.history, false, "Requests");
-        ui.selectable_value(&mut state.history, true, tr!("History", "Histórico"));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if state.history {
-                if icon_button(ui, "🗑", tr!("Clear history", "Limpar histórico")).clicked() {
-                    actions.push(Action::ClearHistory);
-                }
-            } else {
-                ui.menu_button(tr!("➕ New", "➕ Novo"), |ui| new_menu(ui, None, actions));
-            }
-        });
+        ui.selectable_value(&mut state.view, View::Requests, "Requests");
+        ui.selectable_value(&mut state.view, View::Tests, tr!("Suites", "Suítes"));
+        ui.selectable_value(&mut state.view, View::History, tr!("History", "Histórico"));
     });
     ui.add_space(2.0);
-    ui.add(TextEdit::singleline(&mut state.search).hint_text(hint(ui, tr!("Filter by name or URL", "Filtrar por nome ou URL"))).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)));
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            match state.view {
+                View::Requests => {
+                    ui.menu_button(tr!("➕ New", "➕ Novo"), |ui| new_menu(ui, None, actions));
+                }
+                View::Tests => {
+                    if ui.button(tr!("➕ New", "➕ Nova")).on_hover_text(tr!("New test suite", "Nova suíte de testes")).clicked() {
+                        actions.push(Action::NewSuite);
+                    }
+                }
+                View::History => {
+                    if icon_button(ui, "🗑", tr!("Clear history", "Limpar histórico")).clicked() {
+                        actions.push(Action::ClearHistory);
+                    }
+                }
+            }
+            ui.add(TextEdit::singleline(&mut state.search).hint_text(hint(ui, tr!("Filter by name or URL", "Filtrar por nome ou URL"))).desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)));
+        });
+    });
     ui.add_space(4.0);
-    if state.history {
-        history(ui, ws, &state.search.to_lowercase(), actions);
-        return false;
+    let needle = state.search.trim().to_lowercase();
+    match state.view {
+        View::Requests => {}
+        View::Tests => {
+            super::suites::list(ui, ws, &needle, actions);
+            return false;
+        }
+        View::History => {
+            history(ui, ws, &needle, actions);
+            return false;
+        }
     }
 
     let mut rows = vec![];
@@ -233,7 +260,7 @@ fn show_row(ui: &mut Ui, row: &Row, active: bool, state: &mut State, actions: &m
             _ if t < 0.5 => DropPos::Before,
             _ => DropPos::After,
         };
-        let stroke = Stroke::new(2.0, p.accent);
+        let stroke = Stroke::new(2.0_f32, p.accent);
         match drop {
             DropPos::Inside => {
                 painter.rect_stroke(rect, round, stroke, StrokeKind::Inside);
@@ -261,6 +288,12 @@ fn show_row(ui: &mut Ui, row: &Row, active: bool, state: &mut State, actions: &m
     r.context_menu(|ui| {
         if row.folder.is_some() {
             ui.menu_button(tr!("New", "Novo"), |ui| new_menu(ui, Some(row.id), actions));
+            if ui.button(tr!("Run tests", "Rodar testes")).clicked() {
+                actions.push(Action::RunTests(row.id));
+            }
+            if ui.button(tr!("Documentation…", "Documentação…")).clicked() {
+                actions.push(Action::OpenDocs(Some(row.id)));
+            }
             if ui.button(tr!("Variables, auth and scripts…", "Variáveis, autenticação e scripts…")).clicked() {
                 actions.push(Action::FolderSettings(row.id));
             }
@@ -285,6 +318,9 @@ fn show_row(ui: &mut Ui, row: &Row, active: bool, state: &mut State, actions: &m
             }
             if ui.button(tr!("Postman format…", "Formato Postman…")).clicked() {
                 actions.push(Action::ExportPostman(Some(row.id)));
+            }
+            if ui.button(tr!("Insomnia format…", "Formato Insomnia…")).clicked() {
+                actions.push(Action::ExportInsomnia(Some(row.id)));
             }
         });
         ui.separator();
@@ -314,7 +350,10 @@ fn history(ui: &mut Ui, ws: &Workspace, needle: &str, actions: &mut Vec<Action>)
                 None => add(tr!("error  ", "erro  "), p.red),
             }
             add(&format!("{}\n", h.at.format(tr!("%b %-d %H:%M:%S", "%d/%m %H:%M:%S"))), p.muted);
-            add(&h.request.url.chars().take(90).collect::<String>(), p.text);
+            let url: String = h.request.url.chars().take(90).collect();
+            for s in super::highlight::url(&url, font.clone(), p).sections {
+                job.append(&url[s.byte_range], 0.0, s.format);
+            }
             job.wrap = egui::text::TextWrapping {
                 max_width: ui.available_width() - 20.0,
                 max_rows: 2,

@@ -1,10 +1,12 @@
-//! Insomnia: exportação v4 (JSON, lista plana) e v5 (YAML, aninhada).
+//! Insomnia: lê a exportação v4 (JSON, lista plana) e a v5 (YAML, aninhada); escreve a v4.
 
 use super::{Imported, text};
-use crate::answers::{self, CALL};
+use crate::answers::{self, CALL, Source};
 use crate::model::*;
 use crate::urlparts;
-use serde_json::Value;
+use crate::vars::{Scope, Segment, parse};
+use base64::Engine as _;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 type Lost = BTreeSet<String>;
@@ -16,7 +18,6 @@ fn list(v: &Value) -> &[Value] {
 /// `{% response 'body', 'req_1', 'b64::…::46b', 'never', 60 %}` → `{{$response(req_1, $.x)}}`.
 /// O id vira o nome da request em `name_responses`.
 fn response(tag: &str) -> Option<String> {
-    use base64::Engine;
     let args: Vec<&str> = tag.strip_prefix("response")?.split(',').map(|a| a.trim().trim_matches(['\'', '"'])).collect();
     let id = args.get(1).filter(|id| !id.is_empty())?;
     let filter = args.get(2).copied().unwrap_or_default();
@@ -93,8 +94,12 @@ fn template(s: &str, lost: &mut Lost) -> String {
         let raw = &rest[..end + 2];
         let inner = rest[2..end].trim();
         if variable {
-            let name = inner.strip_prefix("_.").unwrap_or(inner);
-            let name = name.strip_prefix("_['").and_then(|n| n.strip_suffix("']")).unwrap_or(name);
+            let name = match inner.strip_prefix('_') {
+                // `_['a-b']` e `_.a['b-c']`
+                Some(path) if path.starts_with(['.', '[']) => path.replace("['", ".").replace("']", ""),
+                _ => inner.to_owned(),
+            };
+            let name = name.strip_prefix('.').unwrap_or(&name);
             out.push_str(&format!("{{{{{name}}}}}"));
         } else {
             match inner.split_whitespace().next().unwrap_or_default() {
@@ -380,6 +385,262 @@ fn v5_children(v: &Value, lost: &mut Lost) -> Vec<Node> {
         .collect()
 }
 
+/// O inverso: formato v4, com ids próprios para as respostas citadas.
+struct Export<'a> {
+    scope: &'a Scope,
+    out: Vec<Value>,
+    lost: Lost,
+}
+
+/// `root` vira o workspace. Com autenticação ou scripts, que o workspace de lá não tem,
+/// tudo fica em uma pasta dentro dele.
+pub fn export(root: &Folder, globals: &[KeyValue], environments: &[Environment], scope: &Scope) -> (Value, Vec<String>) {
+    let mut e = Export { scope, out: vec![], lost: Lost::new() };
+    let workspace = id("wrk", root.id);
+    let base = id("env", root.id);
+    e.out.push(json!({"_id": workspace, "_type": "workspace", "parentId": null, "name": root.name, "description": root.description, "scope": "collection"}));
+    let shared: Vec<KeyValue> = globals.iter().chain(&root.variables).cloned().collect();
+    let data = e.data(&shared);
+    e.out.push(json!({"_id": base, "_type": "environment", "parentId": workspace, "name": "Base Environment", "data": data}));
+    for env in environments {
+        let data = e.data(&env.variables);
+        e.out.push(json!({"_id": id("env", env.id), "_type": "environment", "parentId": base, "name": env.name, "data": data}));
+    }
+    if root.auth.kind == AuthKind::Inherit && root.scripts.count() == 0 {
+        e.nodes(&root.items, &workspace);
+    } else {
+        e.folder(&Folder { variables: vec![], ..root.clone() }, &workspace, 0);
+    }
+    let file = json!({
+        "_type": "export",
+        "__export_format": 4,
+        "__export_date": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "__export_source": concat!("requester:", env!("CARGO_PKG_VERSION")),
+        "resources": e.out,
+    });
+    let warnings = if e.lost.is_empty() { vec![] } else { vec![trf!("No equivalent in Insomnia: {}", "Sem equivalente no Insomnia: {}", e.lost.into_iter().collect::<Vec<_>>().join(", "))] };
+    (file, warnings)
+}
+
+fn id(kind: &str, id: uuid::Uuid) -> String {
+    format!("{kind}_{}", id.simple())
+}
+
+impl Export<'_> {
+    fn nodes(&mut self, items: &[Node], parent: &str) {
+        for (i, n) in items.iter().enumerate() {
+            match n {
+                Node::Folder(f) => self.folder(f, parent, i),
+                Node::Request(r) => self.request(r, parent, i),
+            }
+        }
+    }
+
+    fn folder(&mut self, f: &Folder, parent: &str, at: usize) {
+        let group = id("fld", f.id);
+        let mut v = json!({
+            "_id": group, "_type": "request_group", "parentId": parent, "name": f.name, "description": f.description,
+            "environment": self.data(&f.variables), "authentication": self.auth(&f.auth), "metaSortKey": at,
+        });
+        put_scripts(&mut v, &f.scripts);
+        self.out.push(v);
+        self.nodes(&f.items, &group);
+    }
+
+    fn request(&mut self, r: &Request, parent: &str, at: usize) {
+        let ws = r.protocol == Protocol::WebSocket;
+        let request = id(if ws { "ws-req" } else { "req" }, r.id);
+        let names = urlparts::path_param_names(&r.url);
+        let named: Vec<KeyValue> = r.path_params.iter().filter(|p| names.contains(&p.key)).cloned().collect();
+        let mut v = json!({
+            "_id": request, "_type": if ws { "websocket_request" } else { "request" }, "parentId": parent, "name": r.name, "description": r.description,
+            "url": self.template(urlparts::split(&r.url).0), "parameters": self.pairs(&r.params), "pathParameters": self.pairs(&named),
+            "headers": self.pairs(&r.headers), "authentication": self.auth(&r.auth), "metaSortKey": at,
+        });
+        if ws {
+            self.out.push(v);
+            if !r.ws_message.is_empty() {
+                let text = self.template(&r.ws_message);
+                self.out.push(json!({"_id": id("ws-payload", r.id), "_type": "websocket_payload", "parentId": request, "name": r.name, "value": text, "mode": "application/json"}));
+            }
+            return;
+        }
+        v["method"] = r.method.clone().into();
+        v["body"] = self.body(&r.body);
+        // Lá o cabeçalho precisa estar escrito.
+        if let Some(kind) = r.body.mode.content_type()
+            && !r.headers.iter().any(|h| h.enabled && h.key.eq_ignore_ascii_case("content-type"))
+            && let Some(list) = v["headers"].as_array_mut()
+        {
+            list.push(json!({"name": "Content-Type", "value": kind}));
+        }
+        let mut scripts = r.scripts.clone();
+        for check in r.checks.iter().filter(|c| c.enabled) {
+            scripts.post.push_str(&format!("{}{}", if scripts.post.is_empty() { "" } else { "\n" }, check.script()));
+        }
+        put_scripts(&mut v, &scripts);
+        self.out.push(v);
+    }
+
+    fn body(&mut self, b: &Body) -> Value {
+        let mime = b.mode.content_type().unwrap_or_default();
+        match b.mode {
+            BodyMode::None => json!({}),
+            BodyMode::Json => {
+                let text = crate::jsonc::strip(&b.text);
+                if matches!(text, std::borrow::Cow::Owned(_)) {
+                    self.lost.insert(tr!("comments in JSON bodies (removed)", "comentários no corpo JSON (removidos)").into());
+                }
+                json!({"mimeType": mime, "text": self.template(&text)})
+            }
+            BodyMode::Xml | BodyMode::Text => json!({"mimeType": mime, "text": self.template(&b.text)}),
+            BodyMode::Form => json!({"mimeType": mime, "params": self.pairs(&b.form)}),
+            BodyMode::Multipart => {
+                let mut params = vec![];
+                for p in &b.multipart {
+                    let mut v = json!({"name": self.template(&p.key), "type": if p.is_file { "file" } else { "text" }});
+                    v[if p.is_file { "fileName" } else { "value" }] = self.template(&p.value).into();
+                    if !p.content_type.is_empty() {
+                        v["contentType"] = p.content_type.clone().into();
+                    }
+                    if !p.enabled {
+                        v["disabled"] = true.into();
+                    }
+                    params.push(v);
+                }
+                json!({"mimeType": "multipart/form-data", "params": params})
+            }
+            BodyMode::GraphQl => {
+                let mut doc = json!({"query": self.template_in(&b.graphql_query, false)});
+                let variables = self.template(&crate::jsonc::strip(&b.graphql_variables));
+                if !variables.trim().is_empty() {
+                    // Com variáveis fora de aspas ainda não é um JSON.
+                    doc["variables"] = serde_json::from_str(&variables).unwrap_or(Value::String(variables));
+                }
+                json!({"mimeType": "application/graphql", "text": doc.to_string()})
+            }
+            BodyMode::Binary => json!({"mimeType": mime, "fileName": self.template(&b.file)}),
+        }
+    }
+
+    fn pairs(&mut self, list: &[KeyValue]) -> Vec<Value> {
+        let mut out = vec![];
+        for kv in list.iter().filter(|kv| !kv.is_blank()) {
+            let mut v = json!({"name": self.template(&kv.key), "value": self.template(&kv.value)});
+            if !kv.enabled {
+                v["disabled"] = true.into();
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    fn auth(&mut self, a: &Auth) -> Value {
+        match a.kind {
+            AuthKind::Inherit => json!({}),
+            AuthKind::None => json!({"type": "none"}),
+            AuthKind::Basic => json!({"type": "basic", "username": self.template(&a.username), "password": self.template(&a.password)}),
+            AuthKind::Bearer => json!({"type": "bearer", "token": self.template(&a.token), "prefix": ""}),
+            AuthKind::ApiKey => json!({"type": "apikey", "key": self.template(&a.key), "value": self.template(&a.value), "addTo": if a.in_query { "queryParams" } else { "header" }}),
+        }
+    }
+
+    /// Lá um nome não pode ter ponto: `api.host` vira um objeto dentro de outro.
+    fn data(&mut self, list: &[KeyValue]) -> Value {
+        let mut root = json!({});
+        for kv in list.iter().filter(|kv| kv.enabled && !kv.key.trim().is_empty()) {
+            let value = self.template(&kv.value);
+            let mut at = &mut root;
+            for part in kv.key.trim().split('.') {
+                if !at.is_object() {
+                    *at = json!({});
+                }
+                at = &mut at[part];
+            }
+            *at = value.into();
+        }
+        root
+    }
+
+    fn template(&mut self, text: &str) -> String {
+        self.template_in(text, self.scope.bare)
+    }
+
+    fn template_in(&mut self, text: &str, bare: bool) -> String {
+        let mut out = String::with_capacity(text.len());
+        for s in parse(text, bare) {
+            match s {
+                Segment::Literal(s) => out.push_str(s),
+                Segment::Expr { raw, inner } => match self.expression(inner) {
+                    Some(s) => out.push_str(&s),
+                    None => {
+                        self.lost.insert(format!("{{{{{inner}}}}}"));
+                        out.push_str(raw);
+                    }
+                },
+            }
+        }
+        out
+    }
+
+    fn expression(&self, inner: &str) -> Option<String> {
+        if let Some(args) = answers::arguments(inner) {
+            return self.response(args);
+        }
+        let Some(generator) = inner.strip_prefix('$') else {
+            let plain = |p: &str| !p.is_empty() && !p.starts_with(|c: char| c.is_ascii_digit()) && p.chars().all(|c| c.is_alphanumeric() || c == '_');
+            let path: String = inner.split('.').map(|p| if plain(p) { format!(".{p}") } else { format!("['{p}']") }).collect();
+            return Some(format!("{{{{ _{path} }}}}"));
+        };
+        Some(
+            match generator {
+                "uuid" | "guid" => "{% uuid 'v4' %}",
+                "timestamp" => "{% now 'unix', '' %}",
+                "timestampMs" => "{% now 'millis', '' %}",
+                "isoTimestamp" => "{% now 'iso-8601', '' %}",
+                "presentDate" => "{% now 'custom', 'yyyy-MM-dd' %}",
+                _ => return None,
+            }
+            .into(),
+        )
+    }
+
+    fn response(&self, args: &str) -> Option<String> {
+        let r = answers::reference(args).ok()?;
+        let request = id("req", self.scope.find_request(&r.request).ok()?);
+        let encode = |s: &str| format!("b64::{}::46b", base64::engine::general_purpose::STANDARD.encode(s));
+        let (field, filter) = match r.source {
+            Source::Body => ("raw", String::new()),
+            Source::Path(p) => ("body", encode(&p)),
+            Source::Header(h) => ("header", encode(&h)),
+            Source::Status => return None,
+        };
+        let (when, age) = match r.max_age.map(|d| d.as_secs()) {
+            None => ("no-history", 60),
+            Some(0) => ("always", 60),
+            Some(s) => ("when-expired", s),
+        };
+        Some(format!("{{% response '{field}', '{request}', '{filter}', '{when}', {age} %}}"))
+    }
+}
+
+/// Lá o objeto se chama `insomnia`, com a mesma API.
+fn put_scripts(v: &mut Value, s: &Scripts) {
+    for (key, code) in [("preRequestScript", &s.pre), ("afterResponseScript", &s.post)] {
+        if !code.trim().is_empty() {
+            let mut out = String::with_capacity(code.len());
+            for (i, piece) in code.split("pm.").enumerate() {
+                if i > 0 {
+                    let part_of_a_name = out.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+                    out.push_str(if part_of_a_name { "pm." } else { "insomnia." });
+                }
+                out.push_str(piece);
+            }
+            v[key] = out.into();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +700,51 @@ mod tests {
         assert_eq!(r.auth.token, "{{$response('Login, v2', $.token, 60s)}}");
         assert_eq!(r.headers[0].value, "{{$response('Login, v2', header.Location)}}");
         assert!(r.headers[1].value.contains("{% response"));
+    }
+
+    #[test]
+    fn exports_what_it_imports() {
+        let login = Request { name: "Login, v2".into(), method: "POST".into(), url: "{{api.host}}/login".into(), ..Default::default() };
+        let mut me = Request {
+            name: "Me".into(),
+            url: "{{api.host}}/u/:id?a=1&b={{base-x}}".into(),
+            path_params: vec![KeyValue::new("id", "{{$uuid}}")],
+            description: "d".into(),
+            auth: Auth { kind: AuthKind::Bearer, token: "{{$response('Login, v2', $.token, 60s)}}".into(), ..Default::default() },
+            body: Body { mode: BodyMode::Json, text: "{\"a\": {{n}}, // x\n \"b\": \"$uuid $randomCPF\"}".into(), ..Default::default() },
+            scripts: Scripts { pre: "pm.environment.set('a', 1); rpm.x()".into(), post: String::new() },
+            ..Default::default()
+        };
+        urlparts::params_from_url(&mut me);
+        me.params.push(KeyValue { enabled: false, ..KeyValue::new("off", "1") });
+        let file = Request { name: "File".into(), body: Body { mode: BodyMode::Multipart, multipart: vec![Part { key: "f".into(), value: "/x".into(), is_file: true, ..Default::default() }], ..Default::default() }, ..Default::default() };
+        let gql = Request { name: "G".into(), method: "POST".into(), url: "h".into(), body: Body { mode: BodyMode::GraphQl, graphql_query: "query($id: ID) { a }".into(), graphql_variables: "{\n  \"id\": 1\n}".into(), ..Default::default() }, ..Default::default() };
+        let inner = Folder { name: "In".into(), open: false, variables: vec![KeyValue::new("n", "1")], items: [me, file, gql].map(|r| Node::Request(Box::new(r))).into(), ..Default::default() };
+        let root = Folder { name: "API".into(), variables: vec![KeyValue::new("api.host", "https://h"), KeyValue::new("base-x", "2")], items: vec![Node::Request(Box::new(login)), Node::Folder(inner)], ..Default::default() };
+        let mut ws = Workspace { items: vec![Node::Folder(root.clone())], ..Default::default() };
+        ws.environments = vec![Environment { name: "dev".into(), variables: vec![KeyValue::new("tk", "1")], ..Default::default() }];
+        let (file, warnings) = export(&root, &[], &ws.environments, &Scope::for_node(&ws, Some(root.id)));
+        assert!(warnings[0].contains("{{$randomCPF}}") && warnings[0].contains("JSON"), "{warnings:?}");
+        let text = file.to_string();
+        assert!(text.contains("{{ _.api.host }}") && text.contains("_['base-x']") && text.contains("insomnia.environment.set('a', 1); rpm.x()"), "{text}");
+
+        let got = super::super::import(&text).unwrap();
+        let Node::Folder(back) = &got.items[0] else { panic!() };
+        assert_eq!(back.variables, root.variables);
+        let (Node::Folder(a), Node::Folder(b)) = (&root.items[1], &back.items[1]) else { panic!() };
+        assert_eq!((&a.name, &a.variables), (&b.name, &b.variables));
+        for (a, b) in a.items.iter().zip(&b.items) {
+            let (Node::Request(a), Node::Request(b)) = (a, b) else { panic!() };
+            assert_eq!((&a.url, &a.params, &a.path_params, &a.auth, &a.headers, &a.description), (&b.url, &b.params, &b.path_params, &b.auth, &b.headers, &b.description));
+            assert_eq!((&a.body.graphql_query, &a.body.graphql_variables, &a.body.multipart), (&b.body.graphql_query, &b.body.graphql_variables, &b.body.multipart));
+        }
+        let Node::Request(r) = &b.items[0] else { panic!() };
+        assert_eq!(r.body.text, "{\"a\": {{n}},\n \"b\": \"{{$uuid}} $randomCPF\"}");
+        assert_eq!(got.environments[0].variables, ws.environments[0].variables);
+
+        let with_auth = Folder { auth: Auth { kind: AuthKind::None, ..Default::default() }, ..root };
+        let got = super::super::import(&export(&with_auth, &[], &[], &Scope::default()).0.to_string()).unwrap();
+        let Node::Folder(w) = &got.items[0] else { panic!() };
+        assert!(w.variables.len() == 2 && matches!(&w.items[..], [Node::Folder(f)] if f.auth.kind == AuthKind::None && f.items.len() == 2));
     }
 }

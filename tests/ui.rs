@@ -178,7 +178,7 @@ fn sends_with_variables_and_shows_the_response() {
     assert!(h.query_by_label("1 of 1").is_some());
     shot(&mut h, "busca");
     click(&mut h, "Sent");
-    assert!(h.query_by_label_contains("--url 'http://127.0.0.1").is_some());
+    assert!(h.query_by_label_contains("/users/42?expandir=perfil&desde=").is_some() && h.query_by_label_contains("X-Request-Id: ").is_some());
 
     click(&mut h, "History");
     assert_eq!(h.state().ws.history[0].status, Some(200));
@@ -511,7 +511,7 @@ fn closing_asks_about_unsaved_changes() {
 fn new_tab_is_saved_into_a_chosen_folder() {
     let (mut h, _d) = start(Some(sample(1)));
     let tree = h.state().ws.items.clone();
-    click(&mut h, "New tab (Ctrl+T)");
+    click(&mut h, if cfg!(target_os = "macos") { "New tab (Cmd+T)" } else { "New tab (Ctrl+T)" });
     let id = h.state().ws.active_tab.unwrap();
     assert_eq!((h.state().ws.open_tabs.len(), h.state().ws.open_tabs[3]), (4, id));
     assert_eq!(h.state().ws.items, tree, "só entra na árvore ao salvar");
@@ -563,7 +563,7 @@ fn close_all_saving_or_not() {
         let (mut h, _d) = start(Some(sample(1)));
         let first = h.state().ws.active_tab.unwrap();
         type_in(&mut h, "URL", "Y");
-        click(&mut h, "New tab (Ctrl+T)");
+        click(&mut h, if cfg!(target_os = "macos") { "New tab (Cmd+T)" } else { "New tab (Ctrl+T)" });
         type_in(&mut h, "URL", "https://novo");
         let new = h.state().ws.active_tab.unwrap();
         if save {
@@ -849,4 +849,156 @@ fn url_parts_have_their_own_colors() {
         assert_eq!(colors, Some(7));
         shot(&mut h, if dark { "url-escuro" } else { "url-claro" });
     }
+}
+
+#[test]
+fn tests_without_code_and_suites() {
+    let mut ws = sample(server());
+    let mut ids = vec![];
+    ws.items[0].request_ids(&mut ids);
+    for id in ids {
+        if let Some(r) = ws.request_mut(id).filter(|r| r.url.is_empty()) {
+            r.url = "{{baseUrl}}/x".into();
+        }
+    }
+    let (mut h, dir) = start(Some(ws));
+    click(&mut h, "Send");
+    wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
+    // Escolhe a partir da resposta e acrescenta uma que falha.
+    click(&mut h, "Tests");
+    click(&mut h, "➕ Add test");
+    click(&mut h, "From the response");
+    click(&mut h, "$.ok is true");
+    h.key_press(egui::Key::Escape);
+    click(&mut h, "➕ Add test");
+    let r = active(&h);
+    assert_eq!(r.checks.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["status", "$.ok", "$."]);
+    h.get_by_label("Field 3").focus();
+    h.run_steps(2);
+    h.event(Event::Text("nada".into()));
+    h.run_steps(2);
+    assert_eq!(active(&h).checks[2].key, "$.nada");
+    click(&mut h, "Send");
+    wait(&mut h, "testes", |h| h.query_by_label("Tests (2/3)").is_some());
+    click(&mut h, "Tests (2/3)");
+    assert!(h.query_by_label("$.nada exists").is_some());
+    shot(&mut h, "testes-da-request");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(3);
+
+    // Suíte com uma pasta e uma request avulsa.
+    click(&mut h, "Suites");
+    click(&mut h, "➕ New");
+    h.run_steps(2);
+    click(&mut h, "Add “Catálogo”");
+    click(&mut h, "Add “Usuários”");
+    click(&mut h, "Move up");
+    let suite = h.state().ws.suites[0].clone();
+    assert_eq!(suite.steps.len(), 2);
+    click(&mut h, "Run tests");
+    wait(&mut h, "fim", |h| h.query_by_label("2 passed").is_some() && h.query_by_label("1 failed").is_some());
+    shot(&mut h, "suite");
+    assert!(h.query_by_label_contains("✖ $.nada exists").is_some());
+    click(&mut h, "API Loja/Usuários/Buscar usuário");
+    assert_eq!(active(&h).name, "Buscar usuário");
+
+    h.state_mut().save_now();
+    let saved: Workspace = serde_json::from_slice(&std::fs::read(dir.0.join("workspace.json")).unwrap()).unwrap();
+    assert_eq!(saved.suites.len(), 1);
+}
+
+#[test]
+fn comments_in_the_body_and_the_whole_call() {
+    let mut ws = sample(server());
+    let mut ids = vec![];
+    ws.items[0].request_ids(&mut ids);
+    let id = *ids.iter().find(|id| ws.request(**id).unwrap().name == "Criar pedido").unwrap();
+    let r = ws.request_mut(id).unwrap();
+    r.url = "{{baseUrl}}/pedidos?canal=app%20novo".into();
+    requester::urlparts::params_from_url(r);
+    r.body.text = "{\n  // quem pediu\n  \"cliente\": {{userId}}, /* vem do ambiente */\n  \"id\": \"{{$uuid}}\",\n  \"site\": \"http://loja\",\n  // \"cupom\": \"{{cupom}}\"\n}".into();
+    ws.active_tab = Some(id);
+    let (mut h, _d) = start(Some(ws));
+    click(&mut h, "Body (JSON)");
+    assert!(h.query_by_label_contains("Invalid JSON").is_none());
+    shot(&mut h, "comentarios");
+    click(&mut h, "Preview");
+    let body = |h: &Harness<App>| h.query_by_label_contains("\"cliente\": 42").and_then(|n| n.accesskit_node().label().or(n.accesskit_node().value())).unwrap_or_default();
+    let first = body(&h);
+    assert!(first.contains("\"site\": \"http://loja\"") && !first.contains("quem pediu") && !first.contains("cupom"), "{first}");
+    assert!(h.query_by_label_contains("Authorization: Bearer abc123").is_some() && h.query_by_label("canal: app novo").is_some() && h.query_by_label_contains("User-Agent: ").is_some());
+    h.run_steps(5);
+    assert_eq!(body(&h), first, "os valores gerados não mudam sozinhos");
+    shot(&mut h, "previa");
+    click(&mut h, "New values");
+    assert_ne!(body(&h), first);
+
+    click(&mut h, "Send");
+    wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
+    h.run_steps(3);
+    click(&mut h, "Params (1)");
+    click(&mut h, "Sent");
+    assert!(body(&h).contains("\"cliente\": 42") && h.query_by_label_contains("Content-Length: ").is_some());
+    shot(&mut h, "enviado");
+}
+
+#[test]
+fn autocomplete_says_why_there_are_no_fields() {
+    let (mut h, _d) = start(Some(sample(server())));
+    click(&mut h, "Headers (1)");
+    let mut write = |text: &str| {
+        h.get_by_label("Value 2").focus();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.event(Event::Text(text.into()));
+        h.run_steps(4);
+        (h.query_by_label_contains("Send that request once").is_some(), h.query_by_label_contains("no saved request called").is_some())
+    };
+    assert_eq!(write("$response(Criar pedido, $."), (true, false));
+    assert_eq!(write("$response(Criar, $."), (false, true));
+}
+
+#[test]
+fn documentation_from_requests_and_responses() {
+    let mut ws = sample(server());
+    let Node::Folder(big) = &mut ws.items[0] else { panic!() };
+    let many = (0..2000).map(|i| Node::Request(Box::new(Request { name: format!("Rota {i}"), url: format!("{{{{baseUrl}}}}/rotas/{i}"), ..Default::default() }))).collect();
+    big.items.push(Node::Folder(Folder { name: "Muitas".into(), open: false, items: many, ..Default::default() }));
+    let (mut h, _d) = start(Some(ws));
+    click(&mut h, "Send");
+    wait(&mut h, "resposta", |h| h.query_by_label("200 OK").is_some());
+    h.run_steps(3);
+    click(&mut h, "Docs");
+    h.run_steps(2);
+    h.get_by_label("Filter routes").focus();
+    h.event(Event::Text("buscar".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("only in this session").is_some() && h.query_by_label("Rota 1").is_none());
+    shot(&mut h, "docs");
+    if let Ok(dir) = std::env::var("REQUESTER_SHOTS") {
+        let mut ws = h.state().ws.clone();
+        let Node::Folder(f) = &mut ws.items[0] else { panic!() };
+        f.items.pop();
+        let docs = requester::docs::build(&ws, None);
+        std::fs::write(format!("{dir}/docs.html"), requester::docs::html(&docs)).unwrap();
+        std::fs::write(format!("{dir}/docs.json"), requester::docs::openapi(&docs).0.to_string()).unwrap();
+    }
+    click(&mut h, "Keep responses (1)");
+    h.run_steps(3);
+    assert!(h.query_by_label("only in this session").is_none() && h.query_by_label("Remove example 200").is_some());
+    let id = h.state().ws.active_tab.unwrap();
+    assert_eq!(h.state().ws.request(id).unwrap().examples.len(), 1);
+    assert!(!h.state().ws.unsaved(id));
+
+    h.get_by_label("Filter routes").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("rota".into()));
+    h.run_steps(3);
+    let start = std::time::Instant::now();
+    h.run_steps(20);
+    println!("quadro com 2000 rotas: {:?}", start.elapsed() / 20);
+    assert!(h.query_by_label_contains("Rota 1999").is_none(), "só as linhas visíveis são desenhadas");
+    click(&mut h, "Open request");
+    assert_eq!(h.state().ws.request(h.state().ws.active_tab.unwrap()).unwrap().name, "Rota 0");
 }

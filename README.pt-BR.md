@@ -8,7 +8,20 @@ Cliente de APIs para desktop, escrito em Rust com [egui](https://github.com/emil
 
 ![Requester](docs/screenshot.png)
 
-## Instalar (Debian, Ubuntu e derivados)
+## Instalar
+
+Cada versão tem os instaladores em [Releases](https://github.com/joaodobread/requester/releases).
+
+| Sistema | Arquivo | |
+|---|---|---|
+| Debian, Ubuntu | `.deb` | `sudo apt install ./requester_*.deb`, ou o repositório apt abaixo |
+| Arch, Manjaro | `.pkg.tar.zst` | `sudo pacman -U requester-*.pkg.tar.zst` |
+| macOS 11+ | `.dmg` | Abra e arraste o Requester para Aplicativos |
+| Windows 10+ | `-setup.exe` | Execute; não precisa de administrador |
+
+Os arquivos de macOS e Windows **não têm assinatura** de um certificado pago, então o sistema avisa na primeira vez. No macOS, abra **Ajustes do Sistema → Privacidade e Segurança** e clique em **Abrir Mesmo Assim**. No Windows, clique em **Mais informações → Executar assim mesmo**.
+
+### Repositório apt
 
 Pelo repositório apt, para receber as versões novas junto com o `apt upgrade`:
 
@@ -18,7 +31,7 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/requester.gpg] https://joaod
 sudo apt update && sudo apt install requester
 ```
 
-Ou baixe o `.deb` em [Releases](https://github.com/joaodobread/requester/releases) e rode `sudo apt install ./requester_*.deb`. Precisa do Ubuntu 22.04, do Debian 12 ou mais novo, em x86-64.
+O `.deb` precisa do Ubuntu 22.04, do Debian 12 ou mais novo, em x86-64.
 
 ## Compilar
 
@@ -39,7 +52,9 @@ cargo test
 - **Importa:** cURL (bash, Chrome e cmd do Windows), Postman v2.x, Insomnia v4 e v5, e o formato próprio. Dá para colar um cURL direto no campo de URL ou arrastar o arquivo para a janela.
 - **Importa Swagger/OpenAPI** (3.x e 2.0, JSON ou YAML), de arquivo ou URL. Serve também o endereço da página do Swagger. Cada rota vira uma request com parâmetros e corpo de exemplo; `baseUrl` e os tokens ficam nas variáveis da pasta. Um `baseUrl` no ambiente ativo tem prioridade sobre o da pasta.
 - **Rascunhos:** editar uma request não a altera até o Ctrl+S; o ponto laranja marca o que falta salvar. Rascunhos continuam lá depois de fechar o app, e ficam fora das exportações.
-- **Exporta:** formato próprio, coleção e ambiente do Postman, e cURL.
+- **Exporta:** formato próprio, coleção e ambiente do Postman, Insomnia v4, OpenAPI 3 e cURL.
+- **Chamada completa:** a aba **Prévia** mostra a URL, os cabeçalhos e o corpo com os valores no lugar das variáveis, antes de enviar. A aba **Enviado** da resposta mostra o que saiu.
+- **Comentários no corpo JSON:** `//` e `/* */` ficam na request e são removidos no envio, assim como a vírgula que sobrar depois do último item.
 - **Scripts:** JavaScript antes do envio e depois da resposta, com a API `pm` do Postman.
 - **Idiomas:** inglês (padrão) e português. Troque em **⚙ → Language**.
 
@@ -105,6 +120,29 @@ Também valem os nomes antigos (`postman.setEnvironmentVariable`, `tests[...]`, 
 
 Os scripts não leem arquivos nem executam programas, mas podem ler suas variáveis e acessar a rede. Confira os scripts de coleções de terceiros antes de enviar, ou desligue tudo nas configurações. Um script que roda 10 s sem pausa é interrompido.
 
+## Testes e suítes
+
+A aba **Testes** de uma request diz o que esperar da resposta, sem código: status, tempo, corpo, um cabeçalho ou um campo do JSON (`$.itens[0].id`). As verificações e os `pm.test` dos scripts aparecem juntos no resultado.
+
+Uma **suíte** roda várias requests e pastas em ordem, no ambiente ativo. Crie uma em **Suítes**, na barra lateral. Para testar só uma pasta, clique nela com o botão direito e escolha **Rodar testes**. Uma request sem testes passa quando o status é menor que 400.
+
+No terminal ou em CI:
+
+```bash
+requester test "Fumaça" --file requester.json --env Homologação --var token="$TOKEN" --junit relatorio.xml
+```
+
+Sai com 0 se tudo passou, 1 se algo falhou e 2 se não deu para rodar. O arquivo vem de **Exportar → Tudo, formato Requester**; sem `--file`, usa os dados do app. **O arquivo inclui tokens e senhas salvos**: tire-os antes de pôr em um repositório e passe por `--var`.
+
+## Documentação
+
+**Docs**, na barra de cima, ou **Documentação…** no menu de uma pasta, mostra cada rota com parâmetros, corpo, campos e respostas, a partir das requests salvas e do que elas responderam.
+
+- As respostas recebidas valem até fechar o app. **Guardar respostas** as salva como exemplo, uma por status; listas grandes ficam só com os primeiros itens.
+- Exporta uma página HTML, em um arquivo só, ou OpenAPI 3 (para Swagger UI, Redoc e geradores de código).
+- Senhas, tokens e campos com nome de segredo ficam de fora. Confira os outros dados dos exemplos antes de publicar: uma resposta real pode ter nomes e e-mails de pessoas.
+- Os tipos são deduzidos dos exemplos.
+
 ## Usar a resposta de outra request
 
 Em vez de um script, escreva `$response(Nome da request, $.campo)` em qualquer campo. Digite `$res` e escolha na lista: depois do primeiro envio, ela mostra os campos que a resposta tem.
@@ -141,7 +179,7 @@ Outros clientes usam o JSON do botão **Copiar JSON**, nas configurações. Func
 **Sync**, na barra de cima, mantém dois ou mais computadores iguais por um repositório git, sem servidor. Crie um repositório **privado** e vazio, cole o endereço (`voce/requester-data` ou qualquer URL git) e faça o mesmo no outro computador. O app usa o `git` do sistema e o login que ele já tem (`gh auth login` ou chave SSH).
 
 - Sincroniza sozinho depois de salvar e a cada 5 minutos. Rascunhos, histórico e configurações ficam em cada computador.
-- Mudanças em campos diferentes se juntam. Se o mesmo campo mudou dos dois lados, você escolhe a versão.
+- Mudanças em campos diferentes se juntam. Se o mesmo campo mudou dos dois lados, você escolhe a versão. As suítes e os exemplos da documentação também sincronizam.
 - **Segredos não são enviados**: senhas e tokens da aba Auth, e cabeçalhos, parâmetros, campos de formulário e variáveis com nome de segredo (`token`, `senha`, `key`…). O 🔒 nas tabelas de variáveis muda isso para cada uma. Corpos JSON, scripts e notas vão como estão.
 
 ## Atalhos
@@ -159,11 +197,11 @@ Outros clientes usam o JSON do botão **Copiar JSON**, nas configurações. Func
 
 ## Dados
 
-Tudo fica em `~/.local/share/requester/workspace.json`, gravado automaticamente (inclusive os rascunhos) e legível só pelo seu usuário. **Tokens e senhas são guardados sem criptografia**, e os arquivos exportados também os incluem. `REQUESTER_DATA_DIR` muda a pasta.
+Tudo fica em `workspace.json`, gravado automaticamente (inclusive os rascunhos), em `~/.local/share/requester` (Linux), `~/Library/Application Support/Requester` (macOS) ou `%APPDATA%\Requester` (Windows). **Tokens e senhas são guardados sem criptografia**, e os arquivos exportados também os incluem. `REQUESTER_DATA_DIR` muda a pasta.
 
 ## Ainda não tem
 
-OAuth 2, gRPC e um runner de coleções. Ao importar, o app avisa o que ficou de fora.
+OAuth 2 e gRPC. Ao importar, o app avisa o que ficou de fora.
 
 ## Código
 
@@ -173,6 +211,10 @@ OAuth 2, gRPC e um runner de coleções. Ao importar, o app avisa o que ficou de
 | `src/vars.rs` | variáveis e geradores |
 | `src/urlparts.rs`, `src/prepare.rs` | da request editável ao que vai para a rede |
 | `src/script/` | scripts: QuickJS em Rust e a API `pm` em `prelude.js` |
+| `src/checks.rs`, `src/ui/suites.rs`, `src/terminal.rs` | verificações, suítes e `requester test` |
+| `src/docs.rs`, `src/ui/docs.rs` | documentação, HTML e OpenAPI |
+| `src/jsonc.rs` | comentários no JSON |
+| `src/ui/call.rs` | a chamada completa |
 | `src/mcp.rs`, `src/ui/llm.rs` | servidor MCP e as suas ferramentas |
 | `src/sync/` | sincronização: arquivos sem segredos, junção de mudanças e git |
 | `src/i18n.rs` | idiomas; os textos ficam no lugar de uso, com `tr!` e `trf!` |
@@ -190,7 +232,7 @@ Mude `version` no `Cargo.toml`, faça o commit e envie a tag:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-O GitHub Actions testa, gera o `.deb`, cria a release e atualiza o repositório apt. Antes da primeira, o dono do repositório roda `./packaging/setup-apt.sh` uma vez, para criar a chave de assinatura.
+O GitHub Actions testa, gera os instaladores de cada sistema, cria a release e atualiza o repositório apt. Antes da primeira, o dono do repositório roda `./packaging/setup-apt.sh` uma vez, para criar a chave de assinatura.
 
 ## Licença
 

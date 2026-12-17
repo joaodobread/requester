@@ -236,15 +236,20 @@ fn tidy(files: &mut Snapshot, sources: &[&Snapshot]) {
         }
     }
 
-    let existing = ids(files, "environments");
-    if let Some(root) = files.get_mut(ROOT) {
-        let mut list: Vec<Uuid> = id_list(&root["environments"]).into_iter().filter(|id| existing.contains(id)).collect();
+    for kind in ["environments", "suites"] {
+        let existing = ids(files, kind);
+        let Some(root) = files.get_mut(ROOT) else { continue };
+        let mut list: Vec<Uuid> = id_list(&root[kind]).into_iter().filter(|id| existing.contains(id)).collect();
         for id in existing {
             if !list.contains(&id) {
                 list.push(id);
             }
         }
-        root["environments"] = list.iter().map(Uuid::to_string).collect();
+        if kind == "suites" && list.is_empty() {
+            root.as_object_mut().and_then(|o| o.shift_remove(kind));
+        } else {
+            root[kind] = list.iter().map(Uuid::to_string).collect();
+        }
     }
 }
 

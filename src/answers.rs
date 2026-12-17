@@ -184,6 +184,15 @@ enum Step<'a> {
     Index(i64),
 }
 
+/// O caminho como se escreve em JavaScript, sem falhar no meio quando algo não existe.
+pub fn script_path(path: &str) -> Result<String, String> {
+    let part = |s: Step| match s {
+        Step::Key(k) => format!("?.[{}]", Value::from(k.as_ref())),
+        Step::Index(i) => format!("?.at?.({i})"),
+    };
+    Ok(steps(path)?.into_iter().map(part).collect())
+}
+
 /// `$.a.b[0]['c d'][-1]`
 fn steps(path: &str) -> Result<Vec<Step<'_>>, String> {
     let bad = || trf!("invalid path {path}; use $.field, $.list[0] or $['field']", "caminho inválido {path}; use $.campo, $.lista[0] ou $['campo']");

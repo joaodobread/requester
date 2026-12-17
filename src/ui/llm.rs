@@ -80,8 +80,21 @@ pub fn tools() -> Value {
                 "variables": {"description": "graphql: an object or text"}
             }
         },
+        "checks": {
+            "type": "array",
+            "description": "What the response must have, checked on every send. Replaces the current list",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "status, time (ms), body, header.Name or a JSON path such as $.user.id"},
+                    "op": {"type": "string", "enum": ["equals", "not_equals", "contains", "not_contains", "exists", "missing", "less", "greater"]},
+                    "value": {"description": "May have {{variables}}. status also takes 2xx"}
+                },
+                "required": ["target", "op"]
+            }
+        },
         "pre_request_script": {"type": "string", "description": "JavaScript with the Postman pm API"},
-        "post_response_script": {"type": "string", "description": "JavaScript with the Postman pm API; pm.test results come back from send_request"},
+        "post_response_script": {"type": "string", "description": "JavaScript with the Postman pm API; pm.test results come back from send_request. Prefer checks for simple tests"},
         "description": {"type": "string"}
     });
     let with = |extra: &[(&str, &Value)]| {
@@ -119,13 +132,23 @@ pub fn tools() -> Value {
             "path": {"type": "string", "description": "Part of the JSON, such as $.items[0]"},
             "offset": {"type": "integer", "description": "Where to continue a long body"}
         }), &["request"], read),
-        tool("delete_item", "Delete a request, or a folder with everything in it", json!({"item": request}), &["item"], delete),
+        tool("delete_item", "Delete a request, a test suite, or a folder with everything in it", json!({"item": request}), &["item"], delete),
         tool("update_folder", "Create a folder, or change its settings, which apply to the requests inside", json!({
             "folder": {"type": "string", "description": "Path; created if missing"},
             "name": {"type": "string", "description": "New name"},
             "auth": auth, "variables": map("Variables"),
             "pre_request_script": {"type": "string"}, "post_response_script": {"type": "string"}, "description": {"type": "string"}
         }), &["folder"], write),
+        tool("list_suites", "List the test suites: requests and folders that run in order", json!({}), &[], read),
+        tool("save_suite", "Create a test suite, or replace the one with this name", json!({
+            "name": {"type": "string"},
+            "steps": {"type": "array", "items": {"type": "string"}, "description": "Requests and folders, in order"},
+            "stop_on_failure": {"type": "boolean"}
+        }), &["name", "steps"], write),
+        tool("run_tests", "Send the requests of a suite or folder in order, with the active environment, and return what passed. A request passes when its checks and pm.test scripts do or, without any, when the status is below 400", json!({
+            "name": {"type": "string", "description": "Suite, or folder path"},
+            "timeout_seconds": {"type": "integer", "description": "Default 300, at most 3600"}
+        }), &["name"], send),
         tool("list_variables", "List environments, globals and folder variables", json!({}), &[], read),
         tool("set_variables", "Set variables in an environment (created if missing), or in the globals when no environment is given", json!({
             "environment": {"type": "string"},
@@ -170,6 +193,8 @@ fn check(tool: &str, arguments: &Value) -> Result<(), String> {
                 Some("string") => v.is_string(),
                 Some("integer") => v.is_u64(),
                 Some("object") => v.is_object(),
+                Some("boolean") => v.is_boolean(),
+                Some("array") => v.is_array(),
                 _ => true,
             };
             if !ok {
@@ -194,13 +219,20 @@ fn check(tool: &str, arguments: &Value) -> Result<(), String> {
 
 // ---------------------------------------------------------------- execução
 
+/// `requester test`: a própria pessoa no terminal, então o acesso da LLM não conta.
+pub const TERMINAL: &str = "terminal:run_tests";
+
 pub fn call(app: &Mutex<App>, ctx: &egui::Context, tool: &str, arguments: &Value) -> Result<String, String> {
-    let result = check(tool, arguments).and_then(|()| {
+    let result = if tool == TERMINAL { run_tests(app, ctx, arguments) } else { check(tool, arguments).and_then(|()| {
         if !lock(app).ws.settings.mcp {
             return Err("The user turned off LLM access in Requester's settings".into());
         }
-        if tool == "send_request" { send(app, ctx, arguments) } else { run(&mut lock(app), ctx, tool, arguments) }
-    });
+        match tool {
+            "send_request" => send(app, ctx, arguments),
+            "run_tests" => run_tests(app, ctx, arguments),
+            _ => run(&mut lock(app), ctx, tool, arguments),
+        }
+    })};
     ctx.request_repaint();
     // Um valor secreto pode voltar em qualquer texto: URL, erro, console, eco do servidor.
     let mask = Mask::new(&lock(app).ws);
@@ -277,6 +309,15 @@ fn run(app: &mut App, ctx: &egui::Context, tool: &str, a: &Value) -> Result<Valu
         }
         "delete_item" => {
             let name = text("item").unwrap_or_default();
+            if let Some(i) = app.ws.suites.iter().position(|s| s.name == name)
+                && find_folder(&app.ws, name).is_none()
+                && find(&app.ws, name).is_err()
+            {
+                app.storage.backup(&app.ws, "workspace.before-llm-delete.json").map_err(|e| e.to_string())?;
+                app.ws.suites.remove(i);
+                app.told(trf!("deleted the suite “{name}”", "excluiu a suíte “{name}”"));
+                return Ok(json!({"deleted_suite": name}));
+            }
             let id = find_folder(&app.ws, name).map_or_else(|| find(&app.ws, name), Ok)?;
             let path = path(&app.ws, id);
             let mut ids = vec![];
@@ -306,6 +347,38 @@ fn run(app: &mut App, ctx: &egui::Context, tool: &str, a: &Value) -> Result<Valu
             let path = path(&app.ws, id);
             app.told(trf!("changed the folder “{path}”", "alterou a pasta “{path}”"));
             Ok(json!({"folder": path, "id": id}))
+        }
+        "list_suites" => Ok(app
+            .ws
+            .suites
+            .iter()
+            .map(|s| json!({"name": s.name, "steps": s.steps.iter().filter(|id| app.ws.node(**id).is_some()).map(|id| path(&app.ws, *id)).collect::<Vec<_>>(), "stop_on_failure": s.stop_on_failure}))
+            .collect()),
+        "save_suite" => {
+            let name = text("name").unwrap_or_default().trim();
+            if name.is_empty() {
+                return Err("name cannot be empty".into());
+            }
+            let mut steps = vec![];
+            for s in a["steps"].as_array().into_iter().flatten() {
+                let s = s.as_str().ok_or("steps must be names")?;
+                let id = find_folder(&app.ws, s).map_or_else(|| find(&app.ws, s), Ok)?;
+                if !steps.contains(&id) {
+                    steps.push(id);
+                }
+            }
+            let at = app.ws.suites.iter().position(|s| s.name == name).unwrap_or_else(|| {
+                app.ws.suites.push(Suite { name: name.to_owned(), ..Default::default() });
+                app.ws.suites.len() - 1
+            });
+            let suite = &mut app.ws.suites[at];
+            suite.steps = steps;
+            if let Some(stop) = a["stop_on_failure"].as_bool() {
+                suite.stop_on_failure = stop;
+            }
+            let count = suite.steps.len();
+            app.told(trf!("saved the suite “{name}”", "salvou a suíte “{name}”"));
+            Ok(json!({"saved": name, "steps": count}))
         }
         "list_variables" => Ok(variables(&app.ws)),
         "set_variables" => {
@@ -339,9 +412,7 @@ fn run(app: &mut App, ctx: &egui::Context, tool: &str, a: &Value) -> Result<Valu
             let name = text("environment").unwrap_or_default();
             app.ws.active_env = match name {
                 "" => None,
-                _ => Some(app.ws.environments.iter().find(|e| e.name == name || e.id.to_string() == name).map(|e| e.id).ok_or_else(|| {
-                    format!("There is no environment “{name}”. There are: {}", app.ws.environments.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "))
-                })?),
+                _ => Some(environment(&app.ws, name)?),
             };
             let shown = if name.is_empty() { tr!("none", "nenhum") } else { name };
             app.told(trf!("active environment: {shown}", "ambiente ativo: {shown}"));
@@ -416,6 +487,59 @@ fn send(app: &Mutex<App>, ctx: &egui::Context, a: &Value) -> Result<Value, Strin
     }
 }
 
+/// Sem `name`, roda todas as requests.
+fn run_tests(app: &Mutex<App>, ctx: &egui::Context, a: &Value) -> Result<Value, String> {
+    let limit = Duration::from_secs(a["timeout_seconds"].as_u64().unwrap_or(300).clamp(1, 3600));
+    let started = {
+        let mut app = lock(app);
+        let env = match a["environment"].as_str() {
+            Some(name) => Some(environment(&app.ws, name)?),
+            None => app.ws.active_env,
+        };
+        match a["name"].as_str() {
+            None => app.start_run_all(env)?,
+            Some(name) => {
+                let suite = app.ws.suites.iter().find(|s| s.name == name || s.id.to_string() == name).map(|s| s.id);
+                let source = suite.or_else(|| find_folder(&app.ws, name)).or_else(|| find(&app.ws, name).ok());
+                let source = source.ok_or_else(|| {
+                    let names: Vec<_> = app.ws.suites.iter().map(|s| s.name.as_str()).collect();
+                    format!("There is no suite or folder “{name}”. Suites: {}", if names.is_empty() { "none".into() } else { names.join(", ") })
+                })?;
+                app.start_run(source, env)?;
+                app.toast(trf!("Running the tests of “{name}”", "Rodando os testes de “{name}”"), false);
+            }
+        }
+        Instant::now()
+    };
+    ctx.request_repaint();
+    loop {
+        {
+            let mut app = lock(app);
+            app.poll(ctx);
+            let late = started.elapsed() > limit;
+            if late {
+                app.stop_run();
+            }
+            let run = app.run.as_ref().ok_or("The tests were interrupted")?;
+            if !run.running() {
+                let mut v = run.report();
+                if late {
+                    v["timed_out"] = format!("stopped after {} s", limit.as_secs()).into();
+                }
+                app.save_now();
+                return Ok(v);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn environment(ws: &Workspace, name: &str) -> Result<Uuid, String> {
+    ws.environments.iter().find(|e| e.name == name || e.id.to_string() == name).map(|e| e.id).ok_or_else(|| {
+        format!("There is no environment “{name}”. There are: {}", ws.environments.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "))
+    })
+}
+
 /// Cabeçalhos e corpo, com os campos de nome secreto ocultos e cortado no limite.
 fn body(out: &mut Value, ws: &Workspace, answer: &Answer, path: Option<&str>, offset: usize) -> Result<(), String> {
     let open = ws.settings.mcp_secrets;
@@ -458,7 +582,7 @@ fn body(out: &mut Value, ws: &Workspace, answer: &Answer, path: Option<&str>, of
 
 // ---------------------------------------------------------------- leitura
 
-fn path(ws: &Workspace, id: Uuid) -> String {
+pub fn path(ws: &Workspace, id: Uuid) -> String {
     let mut parts: Vec<&str> = ws.ancestors(id).iter().map(|f| f.name.as_str()).collect();
     parts.extend(ws.node(id).map(Node::name));
     parts.join("/")
@@ -589,7 +713,7 @@ fn describe(ws: &Workspace, id: Uuid) -> Value {
     let mut out = json!({
         "id": id, "path": path(ws, id), "method": r.method, "url": r.url,
         "params": pairs(&r.params), "path_params": pairs(&r.path_params), "headers": pairs(&r.headers),
-        "auth": auth_view(&r.auth), "body": body,
+        "auth": auth_view(&r.auth), "body": body, "checks": crate::checks::to_json(&r.checks),
         "pre_request_script": r.scripts.pre, "post_response_script": r.scripts.post, "description": r.description,
     });
     if r.auth.kind == AuthKind::Inherit {
@@ -781,6 +905,9 @@ fn fill(r: &mut Request, a: &Value) -> Result<(), String> {
     merge(&mut r.headers, &a["headers"], false)?;
     authentication(&mut r.auth, &a["auth"])?;
     scripts(&mut r.scripts, a);
+    if !a["checks"].is_null() {
+        r.checks = crate::checks::from_json(&a["checks"])?;
+    }
     let b = &a["body"];
     if !b.is_null() {
         if let Some(t) = b["type"].as_str() {

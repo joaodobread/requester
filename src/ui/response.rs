@@ -1,4 +1,5 @@
 use super::Action;
+use super::call::Call;
 use super::highlight::{self, Syntax, format_json};
 use super::theme::{mono, palette};
 use super::widgets::{VarEdit, hint, named, icon_button, pal, primary_button};
@@ -86,7 +87,7 @@ pub struct ResponseState {
     script_error: Option<String>,
     skipped: bool,
     request: Request,
-    curl: String,
+    call: Option<Call>,
     warning: Option<String>,
     error: Option<String>,
     head: Option<Head>,
@@ -106,8 +107,8 @@ pub struct ResponseState {
 
 pub fn idle(ui: &mut Ui, protocol: Protocol) {
     let text = match protocol {
-        Protocol::Http => tr!("The response shows up here. Ctrl+Enter sends.", "A resposta aparece aqui. Ctrl+Enter envia."),
-        Protocol::WebSocket => tr!("Messages show up here. Ctrl+Enter connects.", "As mensagens aparecem aqui. Ctrl+Enter conecta."),
+        Protocol::Http => trf!("The response shows up here. {} sends.", "A resposta aparece aqui. {} envia.", keys!("Enter")),
+        Protocol::WebSocket => trf!("Messages show up here. {} connects.", "As mensagens aparecem aqui. {} conecta.", keys!("Enter")),
     };
     ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(pal(ui).muted)));
 }
@@ -126,7 +127,7 @@ impl ResponseState {
             script_error: None,
             skipped: false,
             request,
-            curl: String::new(),
+            call: None,
             warning: None,
             error: None,
             head: None,
@@ -146,9 +147,9 @@ impl ResponseState {
     }
 
     /// A request saiu. Antes disto ela não entra no histórico.
-    pub fn launch(&mut self, job: Job, curl: String, warning: Option<String>, sent: serde_json::Value) {
+    pub fn launch(&mut self, job: Job, call: Call, warning: Option<String>, sent: serde_json::Value) {
         self.job = Some(job);
-        (self.curl, self.warning, self.sent) = (curl, warning, sent);
+        (self.call, self.warning, self.sent) = (Some(call), warning, sent);
         self.started = Instant::now();
         self.at = chrono::Local::now();
         self.recorded = false;
@@ -185,6 +186,21 @@ impl ResponseState {
             out["console"] = self.logs.iter().map(|(_, l)| l.text.clone()).collect();
         }
         out
+    }
+
+    pub fn add_tests(&mut self, tests: Vec<Test>) {
+        self.tests.extend(tests);
+    }
+
+    /// Para uma suíte: o que se sabe desta request depois que tudo terminou.
+    pub fn outcome(&self) -> super::suites::Done {
+        super::suites::Done {
+            status: self.head.as_ref().map(|h| h.status),
+            time: self.elapsed,
+            tests: self.tests.clone(),
+            error: self.error.clone().or_else(|| self.script_error.clone()),
+            skipped: self.skipped,
+        }
     }
 
     /// O que chegou até agora de uma resposta que não termina.
@@ -439,8 +455,10 @@ impl ResponseState {
                 });
             }
             Tab::Sent => {
-                ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(&self.curl).monospace()).extend());
+                ScrollArea::vertical().id_salt("enviado").auto_shrink([false, false]).show(ui, |ui| {
+                    if let Some(call) = &self.call {
+                        call.show(ui);
+                    }
                 });
             }
             Tab::Tests => self.show_tests(ui),
@@ -545,8 +563,10 @@ impl ResponseState {
                     return;
                 }
                 if self.tab == Tab::Sent {
-                    if ui.button(tr!("Copy", "Copiar")).clicked() {
-                        ui.ctx().copy_text(self.curl.clone());
+                    if let Some(call) = &self.call
+                        && ui.button(tr!("Copy as cURL", "Copiar como cURL")).clicked()
+                    {
+                        ui.ctx().copy_text(call.curl.clone());
                         actions.push(Action::Toast(tr!("cURL copied", "cURL copiado").into()));
                     }
                     return;
@@ -556,6 +576,12 @@ impl ResponseState {
                 }
                 if ui.button(tr!("Save…", "Salvar…")).clicked() {
                     actions.push(Action::SaveBody(self.request.id));
+                }
+                if self.job.is_none()
+                    && self.request.protocol == Protocol::Http
+                    && ui.button(tr!("Keep as example", "Guardar como exemplo")).on_hover_text(tr!("Goes into the documentation, without tokens and passwords", "Vai para a documentação, sem tokens nem senhas")).clicked()
+                {
+                    actions.push(Action::KeepExamples(vec![self.request.id]));
                 }
                 if let Some(v) = self.view.as_ref().filter(|v| !v.binary) {
                     if ui.button(tr!("Copy", "Copiar")).clicked() {
@@ -603,7 +629,7 @@ impl ResponseState {
         let mut research = false;
         let s = &mut self.search;
         ui.horizontal(|ui| {
-            let field = TextEdit::singleline(&mut s.text).id(search_id).hint_text(hint(ui, tr!("Find (Ctrl+F)", "Buscar (Ctrl+F)"))).desired_width(220.0).margin(vec2(8.0, 4.0));
+            let field = TextEdit::singleline(&mut s.text).id(search_id).hint_text(hint(ui, &trf!("Find ({})", "Buscar ({})", keys!("F")))).desired_width(220.0).margin(vec2(8.0, 4.0));
             let r = ui.add(field);
             named(&r, tr!("Find in response", "Buscar na resposta"));
             research = r.changed();
@@ -667,7 +693,7 @@ impl ResponseState {
                     let r = ui.add(egui::Label::new(job).extend());
                     if current.is_some_and(|h| row.range.contains(&h.start)) {
                         let y = r.rect.bottom();
-                        ui.painter().hline(r.rect.x_range(), y, egui::Stroke::new(1.0, p.accent));
+                        ui.painter().hline(r.rect.x_range(), y, egui::Stroke::new(1.0_f32, p.accent));
                     }
                 });
             }
@@ -730,7 +756,7 @@ impl ResponseState {
                         .width(width)
                         .show(ui)
                         .changed();
-                    if primary_button(ui, tr!("Send", "Enviar"), 100.0).on_hover_text("Ctrl+Enter").clicked() {
+                    if primary_button(ui, tr!("Send", "Enviar"), 100.0).on_hover_text(keys!("Enter")).clicked() {
                         self.send_message(&req.ws_message, scope);
                     }
                 });
@@ -797,7 +823,7 @@ fn size(n: usize) -> String {
     }
 }
 
-fn duration(d: Duration) -> String {
+pub fn duration(d: Duration) -> String {
     if d.as_millis() < 1000 { format!("{} ms", d.as_millis()) } else { format!("{:.2} s", d.as_secs_f64()) }
 }
 

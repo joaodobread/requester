@@ -1,5 +1,6 @@
 //! Estruturas persistidas: árvore de pastas/requests, ambientes e configurações.
 
+use crate::checks::Check;
 use crate::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -188,6 +189,11 @@ pub struct Request {
     pub ws_message: String,
     pub description: String,
     pub scripts: Scripts,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Check>,
+    /// Respostas guardadas para a documentação.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<crate::docs::Example>,
 }
 
 pub const DEFAULT_NAMES: [&str; 2] = ["New request", "Nova request"];
@@ -207,6 +213,8 @@ impl Default for Request {
             body: Body::default(),
             ws_message: String::new(),
             description: String::new(),
+            checks: vec![],
+            examples: vec![],
             scripts: Scripts::default(),
         }
     }
@@ -292,6 +300,14 @@ impl Node {
         self.id() == id || matches!(self, Node::Folder(f) if f.items.iter().any(|n| n.contains(id)))
     }
 
+    /// Deste nó e de tudo dentro dele, em ordem.
+    pub fn ids(&self, out: &mut Vec<Uuid>) {
+        out.push(self.id());
+        if let Node::Folder(f) = self {
+            f.items.iter().for_each(|n| n.ids(out));
+        }
+    }
+
     pub fn request_ids(&self, out: &mut Vec<Uuid>) {
         match self {
             Node::Folder(f) => f.items.iter().for_each(|n| n.request_ids(out)),
@@ -365,6 +381,23 @@ pub struct HistoryEntry {
 
 pub const HISTORY_LIMIT: usize = 100;
 
+/// Requests para rodar em sequência, com as suas verificações.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Suite {
+    pub id: Uuid,
+    pub name: String,
+    /// Requests e pastas. Uma pasta vale pelo que tiver dentro na hora de rodar.
+    pub steps: Vec<Uuid>,
+    pub stop_on_failure: bool,
+}
+
+impl Default for Suite {
+    fn default() -> Self {
+        Self { id: Uuid::new_v4(), name: tr!("New suite", "Nova suíte").into(), steps: vec![], stop_on_failure: false }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspace {
@@ -373,6 +406,7 @@ pub struct Workspace {
     pub environments: Vec<Environment>,
     pub active_env: Option<Uuid>,
     pub globals: Vec<KeyValue>,
+    pub suites: Vec<Suite>,
     pub settings: Settings,
     pub sync: Option<crate::sync::SyncConfig>,
     pub open_tabs: Vec<Uuid>,
@@ -394,6 +428,7 @@ impl Default for Workspace {
             environments: vec![],
             active_env: None,
             globals: vec![],
+            suites: vec![],
             settings: Settings::default(),
             sync: None,
             answers: Default::default(),

@@ -309,3 +309,29 @@ fn warns_about_public_repositories() {
     let r = git::sync(&d.0.join("p"), &config, &sync::export(&Workspace::default()), &Choices::new());
     assert_eq!(r.err(), Some(Failure::Public));
 }
+
+#[test]
+fn suites_and_checks_travel_too() {
+    use requester::checks::{Check, Op};
+    let (_d, mut a, mut b, _r) = setup();
+    let mut r = req("login");
+    r.checks = vec![Check::new("status", Op::Equals, "200")];
+    a.ws.items = vec![node(&r)];
+    a.ws.suites = vec![Suite { name: "S".into(), steps: vec![r.id], ..Default::default() }];
+    a.ok();
+    b.ok();
+    assert_eq!((&b.ws.suites, &b.ws.request(r.id).unwrap().checks), (&a.ws.suites, &r.checks));
+    // Uma verificação nova de cada lado: ficam as duas.
+    a.edit(r.id, |r| r.checks.push(Check::new("$.a", Op::Exists, "")));
+    b.edit(r.id, |r| r.checks.push(Check::new("$.b", Op::Exists, "")));
+    b.ws.suites.push(Suite { name: "T".into(), ..Default::default() });
+    a.ok();
+    b.ok();
+    a.ok();
+    assert_eq!(a.ws.request(r.id).unwrap().checks.len(), 3);
+    assert_eq!((&a.ws.suites, a.ws.suites.len()), (&b.ws.suites, 2));
+    a.ws.suites.clear();
+    a.ok();
+    b.ok();
+    assert!(b.ws.suites.is_empty());
+}

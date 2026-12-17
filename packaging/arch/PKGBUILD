@@ -1,0 +1,21 @@
+# Maintainer: joaodobread
+# Usa o binário do .deb da mesma versão, compilado em um sistema antigo.
+pkgname=requester
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native API client for HTTP, GraphQL, SSE and WebSocket'
+arch=('x86_64')
+url='https://github.com/joaodobread/requester'
+license=('MIT')
+depends=('ca-certificates' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxkbcommon-x11' 'libxrandr' 'wayland')
+optdepends=('git: sync between computers' 'xdg-desktop-portal: open and save files')
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/requester_${pkgver}_amd64.deb")
+noextract=("requester_${pkgver}_amd64.deb")
+sha256sums=('SKIP')
+
+package() {
+    bsdtar -xOf "requester_${pkgver}_amd64.deb" 'data.tar*' | bsdtar -xf - -C "$pkgdir"
+    install -Dm644 "$pkgdir/usr/share/doc/requester/copyright" "$pkgdir/usr/share/licenses/requester/LICENSE"
+    rm -r "$pkgdir/usr/share/doc"
+}

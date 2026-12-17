@@ -149,6 +149,12 @@ fn auth(v: &Value, lost: &mut Lost) -> Auth {
 fn request(item: &Value, lost: &mut Lost) -> Request {
     let r = &item["request"];
     let mut out = Request { name: text(&item["name"]), scripts: scripts(item), ..Default::default() };
+    for e in item["response"].as_array().into_iter().flatten() {
+        if let Some(code) = e["code"].as_u64().and_then(|c| u16::try_from(c).ok()) {
+            let headers = pairs(&e["header"]).into_iter().map(|kv| (kv.key, kv.value)).collect();
+            crate::docs::Example::new(&crate::answers::Answer::new(code, headers, text(&e["body"]).into_bytes())).save(&mut out);
+        }
+    }
     if let Some(url) = r.as_str() {
         out.url = url.into();
         urlparts::params_from_url(&mut out);
@@ -412,8 +418,20 @@ fn export_request(r: &Request) -> Value {
         request["body"] = body;
     }
     put_auth(&mut request, &r.auth);
-    let mut v = json!({"name": r.name, "request": request, "response": []});
-    put_scripts(&mut v, &r.scripts);
+    let examples: Vec<_> = r
+        .examples
+        .iter()
+        .map(|e| {
+            let header = if e.content_type.is_empty() { json!([]) } else { json!([{"key": "Content-Type", "value": e.content_type}]) };
+            json!({"name": format!("{} {}", e.key, crate::docs::reason(e.status())).trim(), "originalRequest": request, "status": crate::docs::reason(e.status()), "code": e.status(), "header": header, "body": e.body})
+        })
+        .collect();
+    let mut v = json!({"name": r.name, "request": request, "response": examples});
+    let mut scripts = r.scripts.clone();
+    for check in r.checks.iter().filter(|c| c.enabled) {
+        scripts.post.push_str(&format!("{}{}", if scripts.post.is_empty() { "" } else { "\n" }, check.script()));
+    }
+    put_scripts(&mut v, &scripts);
     v
 }
 

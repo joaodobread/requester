@@ -1,6 +1,7 @@
 //! Cores de sintaxe e de variáveis, e a indentação de JSON.
 
 use super::theme::{Palette, palette};
+use crate::jsonc;
 use crate::urlparts;
 use crate::vars::{Scope, Segment, parse};
 use egui::text::{LayoutJob, TextFormat};
@@ -29,9 +30,15 @@ fn tokens(text: &str, syntax: Syntax, p: &Palette) -> Spans {
         Syntax::Url => return url_tokens(text, p),
         _ => {}
     }
+    let mut comments = if syntax == Syntax::Json { jsonc::comments(text) } else { vec![] }.into_iter().peekable();
     while i < b.len() {
         let start = i;
         let c = b[i];
+        if let Some(comment) = comments.next_if(|c| c.start == i) {
+            i = comment.end;
+            out.push((comment, p.muted));
+            continue;
+        }
         let color = match c {
             b'"' if syntax != Syntax::Xml => {
                 i += 1;
@@ -225,6 +232,10 @@ fn job(text: &str, base: Spans, top: Spans, marks: &[Range<usize>], font: FontId
         }
         let hit = |list: &Spans, i: usize| list.get(i).filter(|(r, _)| r.start <= s).map(|(_, c)| *c);
         let mut format = TextFormat::simple(font.clone(), hit(&top, ti).or(hit(&base, bi)).unwrap_or(p.text));
+        // O fundo separa a variável dos textos de cor parecida em volta.
+        if let Some(c) = hit(&top, ti) {
+            format.background = c.gamma_multiply(0.18);
+        }
         if marks.get(mi).is_some_and(|r| r.start <= s) {
             format.background = p.accent;
             format.color = p.on_accent;
@@ -237,6 +248,45 @@ fn job(text: &str, base: Spans, top: Spans, marks: &[Range<usize>], font: FontId
 /// Linha de resposta, com trechos encontrados na busca destacados.
 pub fn line(text: &str, syntax: Syntax, marks: &[Range<usize>], font: FontId, p: &Palette) -> LayoutJob {
     job(text, tokens(text, syntax, p), vec![], marks, font, p)
+}
+
+/// URL só para leitura; sem saber de onde veio, nenhuma variável é dada como inexistente.
+pub fn url(text: &str, font: FontId, p: &Palette) -> LayoutJob {
+    let mut at = 0;
+    let mut top = vec![];
+    for seg in parse(text, true) {
+        let (len, variable) = match seg {
+            Segment::Literal(s) => (s.len(), false),
+            Segment::Expr { raw, .. } => (raw.len(), true),
+        };
+        if variable {
+            top.push((at..at + len, p.known));
+        }
+        at += len;
+    }
+    job(text, url_tokens(text, p), top, &[], font, p)
+}
+
+/// Texto só para leitura que não muda: colorido uma vez por tema.
+pub struct Colored {
+    text: String,
+    syntax: Syntax,
+    jobs: [std::cell::OnceCell<LayoutJob>; 2],
+}
+
+impl Colored {
+    pub fn new(text: String, syntax: Syntax) -> Self {
+        Self { text, syntax, jobs: Default::default() }
+    }
+
+    pub fn show(&self, ui: &mut egui::Ui) {
+        if self.text.is_empty() {
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        let job = self.jobs[usize::from(dark)].get_or_init(|| line(&self.text, self.syntax, &[], super::theme::mono(13.0), palette(dark)));
+        ui.add(egui::Label::new(job.clone()).wrap());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -265,7 +315,12 @@ impl egui::cache::ComputerMut<Key<'_>, LayoutJob> for Computer {
         let p = palette(k.dark);
         let bare = k.scope.bare && k.syntax != Syntax::GraphQl;
         let font = super::theme::mono(k.size);
-        let top = if k.syntax == Syntax::Js { vec![] } else { expressions(k.text, k.scope, bare, p) };
+        let mut top = if k.syntax == Syntax::Js { vec![] } else { expressions(k.text, k.scope, bare, p) };
+        if k.syntax == Syntax::Json {
+            // Não vai ser enviado, então não importa se tem valor.
+            let comments = jsonc::comments(k.text);
+            top.retain(|(r, _)| !comments.iter().any(|c| c.contains(&r.start)));
+        }
         job(k.text, tokens(k.text, k.syntax, p), top, &[], font, p)
     }
 }
@@ -285,8 +340,32 @@ pub fn format_json(text: &str) -> String {
         out.extend(std::iter::repeat_n("  ", depth));
     };
     let b = text.as_bytes();
+    let mut comments = jsonc::comments(text).into_iter().peekable();
     let mut i = 0;
     while i < b.len() {
+        if let Some(c) = comments.next_if(|c| c.start == i) {
+            let before = text[..c.start].trim_end_matches([' ', '\t']);
+            let alone = before.is_empty() || before.ends_with('\n');
+            let last = text[c.end..].trim_start_matches([' ', '\t', '\r']).starts_with('\n') || c.end == b.len();
+            let fresh = out.trim_end_matches(' ').ends_with('\n') || out.is_empty();
+            if !alone && last {
+                // Comentário no fim de uma linha continua nela.
+                out.truncate(out.trim_end().len());
+                out.push(' ');
+            } else if alone && !fresh {
+                newline(&mut out, depth);
+            } else if !fresh {
+                out.push(' ');
+            }
+            out.push_str(&text[c.clone()]);
+            if last {
+                newline(&mut out, depth);
+            } else {
+                out.push(' ');
+            }
+            i = c.end;
+            continue;
+        }
         match b[i] {
             b'"' => {
                 let start = i;
@@ -326,6 +405,7 @@ pub fn format_json(text: &str) -> String {
             }
             c @ (b'}' | b']') => {
                 depth = depth.saturating_sub(1);
+                out.truncate(out.trim_end().len());
                 newline(&mut out, depth);
                 out.push(c as char);
             }
@@ -349,6 +429,7 @@ pub fn format_json(text: &str) -> String {
 
 /// Valida um JSON que pode conter variáveis fora de aspas.
 pub fn check_json(text: &str, bare: bool) -> Result<(), String> {
+    let text = &jsonc::strip(text);
     let plain: String = parse(text, bare)
         .into_iter()
         .map(|s| match s {
@@ -376,6 +457,19 @@ mod tests {
     }
 
     #[test]
+    fn format_keeps_comments() {
+        let src = "// topo\n{\"a\":1, // um\n/* dois */\n\"b\":[1,/* x */2],\"u\":\"http://h\"\n//,\"c\":3\n}";
+        let out = format_json(src);
+        assert_eq!(out, "// topo\n{\n  \"a\": 1, // um\n  /* dois */\n  \"b\": [\n    1,\n    /* x */ 2\n  ],\n  \"u\": \"http://h\"\n  //,\"c\":3\n}");
+        assert_eq!(format_json(&out), out);
+        check_json(src, true).unwrap();
+        let p = palette(true);
+        let colored = tokens(src, Syntax::Json, p);
+        assert!(colored.iter().any(|(r, c)| &src[r.clone()] == "// um" && *c == p.muted));
+        assert!(colored.iter().any(|(r, c)| &src[r.clone()] == "\"http://h\"" && *c == p.green));
+    }
+
+    #[test]
     fn colors_the_parts_of_a_url() {
         let p = palette(true);
         let url = "https://h/{{v}}/u/:id?lang=pt-br&d={{x}}&ok#f";
@@ -392,7 +486,7 @@ mod tests {
     fn never_panics_and_covers_the_text() {
         let p = palette(true);
         let s = Scope { bare: true, ..Default::default() };
-        for t in ["", "\"", "\"\\", "\"é\\é", "{{a}} é <a", "{\"a\":\"{{b}}\",1}", "$", "#", "-", "<!-- é", "\"\\\n\"", "`a\n\\é`/*é", "'\\", "a.delete(1.5e3)//é\n", "/", "?", "&", "é://é/:é?é=é&&=&x#é", "a?b={{c}}&{{d}}=$uuid&", "#?&", "?a&?b=c=d"] {
+        for t in ["", "\"", "\"\\", "\"é\\é", "{{a}} é <a", "{\"a\":\"{{b}}\",1}", "$", "#", "-", "<!-- é", "\"\\\n\"", "`a\n\\é`/*é", "'\\", "a.delete(1.5e3)//é\n", "/", "?", "&", "é://é/:é?é=é&&=&x#é", "a?b={{c}}&{{d}}=$uuid&", "//é", "{/*é", "[1,//\n]", "{{a//b}}/**/é", "#?&", "?a&?b=c=d"] {
             for syn in [Syntax::Plain, Syntax::Url, Syntax::Json, Syntax::Xml, Syntax::GraphQl, Syntax::Js] {
                 let j = job(t, tokens(t, syn, p), expressions(t, &s, true, p), &[], FontId::default(), p);
                 assert_eq!(j.text, t);

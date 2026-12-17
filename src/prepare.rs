@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use uuid::Uuid;
 use crate::model::*;
+use crate::jsonc;
 use crate::urlparts;
 use crate::vars::{Problems, Scope, Segment, parse};
 use base64::Engine as _;
@@ -46,7 +47,18 @@ pub fn prepare(ws: &Workspace, request: &Request) -> Result<Prepared, String> {
 }
 
 pub fn prepare_with(scope: &Scope, request: &Request, auth: &Auth) -> Result<Prepared, String> {
-    build(scope, request, auth, &mut Problems::default(), &mut Problems::default())
+    let (mut strict, mut lenient) = Default::default();
+    let result = build(scope, request, auth, &mut strict, &mut lenient);
+    if strict.is_empty() { result } else { Err(strict.message()) }
+}
+
+/// Como ficaria a chamada, mesmo que ainda falte algum valor, e o que falta.
+pub fn preview(scope: &Scope, request: &Request, auth: &Auth) -> (Result<Prepared, String>, Option<String>) {
+    let (mut strict, mut lenient) = Default::default();
+    let result = build(scope, request, auth, &mut strict, &mut lenient);
+    strict.missing.append(&mut lenient.missing);
+    strict.errors.append(&mut lenient.errors);
+    (result, (!strict.is_empty()).then(|| strict.message()))
 }
 
 /// Requests cuja resposta esta usa e que precisam ser enviadas antes.
@@ -99,7 +111,8 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
     if request.protocol == Protocol::Http {
         payload = match body.mode {
             BodyMode::None => Payload::Empty,
-            BodyMode::Json | BodyMode::Xml | BodyMode::Text => Payload::Text(scope.resolve(&body.text, lenient)),
+            BodyMode::Json => Payload::Text(scope.resolve(&jsonc::strip(&body.text), lenient)),
+            BodyMode::Xml | BodyMode::Text => Payload::Text(scope.resolve(&body.text, lenient)),
             BodyMode::Form => {
                 let mut form = url::form_urlencoded::Serializer::new(String::new());
                 for kv in body.form.iter().filter(|kv| kv.enabled && !kv.is_blank()) {
@@ -123,7 +136,7 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
             BodyMode::GraphQl => {
                 let mut doc = serde_json::Map::new();
                 doc.insert("query".into(), scope.resolve_braces(&body.graphql_query, lenient).into());
-                let variables = scope.resolve(&body.graphql_variables, strict);
+                let variables = scope.resolve(&jsonc::strip(&body.graphql_variables), strict);
                 if !variables.trim().is_empty() && strict.is_empty() {
                     let value: serde_json::Value = serde_json::from_str(&variables)
                         .map_err(|e| trf!("The GraphQL variables are not valid JSON: {e}", "As variáveis do GraphQL não são um JSON válido: {e}"))?;
@@ -148,9 +161,6 @@ fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, l
         }
     }
 
-    if !strict.is_empty() {
-        return Err(strict.message());
-    }
     for (k, v) in &headers {
         HeaderName::from_bytes(k.as_bytes()).map_err(|_| trf!("Invalid header name: {k:?}", "Nome de cabeçalho inválido: {k:?}"))?;
         HeaderValue::from_bytes(v.as_bytes()).map_err(|_| trf!("Invalid value in header {k}", "Valor inválido no cabeçalho {k}"))?;

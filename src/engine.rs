@@ -122,6 +122,24 @@ impl Engine {
         Ok(client)
     }
 
+    /// Cabeçalhos que entram na chamada sem a pessoa pedir.
+    pub fn automatic(&self, p: &Prepared, settings: &Settings) -> Vec<(String, String)> {
+        let host = p.url.host_str().unwrap_or_default();
+        let mut out = vec![("Host".to_owned(), p.url.port().map_or(host.to_owned(), |port| format!("{host}:{port}")))];
+        if let Payload::Text(t) = &p.payload {
+            out.push(("Content-Length".into(), t.len().to_string()));
+        }
+        for (k, v) in [("User-Agent", concat!("Requester/", env!("CARGO_PKG_VERSION"))), ("Accept", "*/*"), ("Accept-Encoding", "zstd, gzip, deflate, br")] {
+            out.push((k.into(), v.into()));
+        }
+        let cookies: Vec<String> = self.cookies(&p.url).into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        if settings.store_cookies && !cookies.is_empty() {
+            out.push(("Cookie".into(), cookies.join("; ")));
+        }
+        out.retain(|(k, _)| !crate::prepare::has_header(&p.headers, k));
+        out
+    }
+
     pub fn send(&mut self, prepared: Prepared, settings: &Settings, notify: Notify) -> Job {
         let (tx, events) = channel();
         let (ws, commands) = unbounded_channel();

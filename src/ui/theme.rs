@@ -98,7 +98,7 @@ pub fn apply(ctx: &Context, dark: bool) {
     v.weak_text_color = Some(p.muted);
     v.panel_fill = p.bg;
     v.window_fill = p.panel;
-    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_stroke = Stroke::new(1.0_f32, p.border);
     v.extreme_bg_color = p.field;
     v.text_edit_bg_color = Some(p.field);
     v.faint_bg_color = p.panel;
@@ -106,12 +106,12 @@ pub fn apply(ctx: &Context, dark: bool) {
     v.warn_fg_color = p.orange;
     v.error_fg_color = p.red;
     v.selection.bg_fill = p.selection;
-    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.selection.stroke = Stroke::new(1.0_f32, p.accent);
     v.window_corner_radius = CornerRadius::same(10);
     v.menu_corner_radius = CornerRadius::same(8);
     let w = &mut v.widgets;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     for (state, fill, stroke) in [
         (&mut w.inactive, p.hover, p.border),
         (&mut w.hovered, p.border, p.muted),
@@ -120,8 +120,8 @@ pub fn apply(ctx: &Context, dark: bool) {
     ] {
         state.weak_bg_fill = fill;
         state.bg_fill = fill;
-        state.bg_stroke = Stroke::new(1.0, stroke);
-        state.fg_stroke = Stroke::new(1.0, p.text);
+        state.bg_stroke = Stroke::new(1.0_f32, stroke);
+        state.fg_stroke = Stroke::new(1.0_f32, p.text);
         state.corner_radius = CornerRadius::same(6);
         state.expansion = 0.0;
     }

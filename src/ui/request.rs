@@ -1,7 +1,9 @@
+use super::call::Call;
 use super::highlight::{Syntax, check_json, format_json};
-use super::widgets::{VarEdit, eye_button, icon_button, kv_table, notes, pal, primary_button};
+use super::widgets::{VarEdit, eye_button, hint, icon_button, kv_table, named, notes, pal, primary_button};
 use super::{Action, PickTarget};
-use crate::answers::CALL;
+use crate::answers::{Answer, CALL};
+use crate::checks::{self, Check, Kind, Op};
 use crate::curl;
 use crate::model::*;
 use crate::urlparts;
@@ -15,7 +17,9 @@ pub enum Tab {
     Auth,
     Body,
     Scripts,
+    Tests,
     Docs,
+    Preview,
 }
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -25,6 +29,8 @@ pub struct Inherited {
     pub unsaved: bool,
     pub auth: String,
     pub scripts: Option<String>,
+    /// Última resposta, de onde saem sugestões de testes.
+    pub answer: Option<std::sync::Arc<Answer>>,
 }
 
 pub fn inherited(ws: &Workspace, req: &Request) -> Inherited {
@@ -38,7 +44,7 @@ pub fn inherited(ws: &Workspace, req: &Request) -> Inherited {
         let names = folders.join(", ");
         Some(trf!("Scripts from these folders run first: {names}", "Antes rodam os scripts destas pastas: {names}"))
     };
-    Inherited { unsaved: ws.drafts.contains_key(&req.id), auth: auth_origin(ws, req), scripts }
+    Inherited { unsaved: ws.drafts.contains_key(&req.id), auth: auth_origin(ws, req), scripts, answer: ws.answers.get(&(req.id, ws.active_env)).cloned() }
 }
 
 /// De onde vem a autenticação quando a request herda.
@@ -67,6 +73,7 @@ pub fn show(
     tab: &mut Tab,
     busy: bool,
     inherited: &Inherited,
+    preview: Option<(&Result<Call, String>, Option<&str>)>,
     actions: &mut Vec<Action>,
 ) -> bool {
     let id = Id::new(("request", req.id));
@@ -81,7 +88,7 @@ pub fn show(
             .desired_width(ui.available_width() - 190.0);
         changed |= ui.add(name).changed();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(inherited.unsaved, egui::Button::new(tr!("Save", "Salvar"))).on_hover_text("Ctrl+S").clicked() {
+            if ui.add_enabled(inherited.unsaved, egui::Button::new(tr!("Save", "Salvar"))).on_hover_text(keys!("S")).clicked() {
                 actions.push(Action::Save(req.id));
             }
             if !ws && ui.button(tr!("Copy cURL", "Copiar cURL")).on_hover_text(tr!("With the variables already resolved", "Com as variáveis já resolvidas")).clicked() {
@@ -93,7 +100,7 @@ pub fn show(
     changed |= address_bar(ui, id, req, scope, busy, actions);
     ui.add_space(4.0);
 
-    if ws && *tab == Tab::Body {
+    if ws && matches!(tab, Tab::Body | Tab::Tests | Tab::Preview) {
         *tab = Tab::Params;
     }
     let count = |list: &[KeyValue]| list.iter().filter(|p| p.enabled && !p.is_blank()).count();
@@ -115,7 +122,13 @@ pub fn show(
             ui.selectable_value(tab, Tab::Body, body);
         }
         ui.selectable_value(tab, Tab::Scripts, badge("Scripts", req.scripts.count()));
+        if !ws {
+            ui.selectable_value(tab, Tab::Tests, badge(tr!("Tests", "Testes"), req.checks.iter().filter(|c| c.enabled).count()));
+        }
         ui.selectable_value(tab, Tab::Docs, tr!("Notes", "Notas"));
+        if !ws {
+            ui.selectable_value(tab, Tab::Preview, tr!("Preview", "Prévia")).on_hover_text(tr!("The whole call, with the values in place of the variables", "A chamada completa, com os valores no lugar das variáveis"));
+        }
     });
     ui.separator();
 
@@ -138,9 +151,127 @@ pub fn show(
             }
             changed |= scripts_editor(ui, id.with("scripts"), &mut req.scripts, !ws, scope);
         }
+        Tab::Tests => changed |= checks_editor(ui, id.with("checks"), &mut req.checks, inherited.answer.as_deref(), scope),
+        Tab::Preview => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr!("What will be sent. Nothing goes out until you send it.", "O que será enviado. Nada sai até você enviar.")).small().color(pal(ui).muted));
+                if ui.button(tr!("New values", "Novos valores")).on_hover_text(tr!("Generate dates, ids and random values again", "Gerar de novo datas, ids e valores aleatórios")).clicked() {
+                    actions.push(Action::RefreshPreview);
+                }
+            });
+            if let Some((call, problem)) = preview {
+                if let Some(text) = problem.or(call.as_ref().err().map(String::as_str)) {
+                    ui.label(RichText::new(text).color(pal(ui).orange));
+                }
+                if let Ok(call) = call {
+                    call.show(ui);
+                }
+            }
+        }
         Tab::Docs => {
             let tip = tr!("Notes about this request", "Anotações sobre esta request");
             changed |= notes(ui, Id::new("notas"), &mut req.description, None, tip);
+        }
+    });
+    changed
+}
+
+fn checks_editor(ui: &mut Ui, id: Id, list: &mut Vec<Check>, answer: Option<&Answer>, scope: &Scope) -> bool {
+    let p = pal(ui);
+    let mut changed = false;
+    let mut remove = None;
+    ui.label(RichText::new(tr!("What the response must have. Checked on every send and in test suites.", "O que a resposta precisa ter. Conferido a cada envio e nas suítes de testes.")).small().color(p.muted));
+    for (i, c) in list.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut c.enabled, "").on_hover_text(tr!("Use this line", "Usar esta linha")).changed();
+            if !c.enabled {
+                ui.set_opacity(0.5);
+            }
+            let kind = c.kind();
+            let combo = egui::ComboBox::from_id_salt(id.with((i, "alvo"))).selected_text(kind.label()).width(130.0).show_ui(ui, |ui| {
+                for k in Kind::ALL {
+                    if ui.selectable_label(k == kind, k.label()).clicked() && k != kind {
+                        c.key = if k == Kind::Json { "$.".into() } else { k.start().into() };
+                        changed = true;
+                    }
+                }
+            });
+            named(&combo.response, &trf!("What to check {}", "O que verificar {}", i + 1));
+            let free = (ui.available_width() - 210.0).max(160.0);
+            let prefix = match kind {
+                Kind::Json => Some(("$.user.id", "")),
+                Kind::Header => Some(("Content-Type", Kind::Header.start())),
+                _ => None,
+            };
+            if let Some((example, prefix)) = prefix {
+                let mut name = c.key[prefix.len()..].to_owned();
+                let field = TextEdit::singleline(&mut name).font(egui::TextStyle::Monospace).hint_text(hint(ui, example)).desired_width(free * 0.45).margin(vec2(8.0, 5.0));
+                let r = ui.add(field);
+                named(&r, &trf!("Field {}", "Campo {}", i + 1));
+                if r.changed() {
+                    // O `$` mantém a linha sendo um campo do JSON enquanto a pessoa digita.
+                    let dollar = if kind == Kind::Json && !name.starts_with('$') { if name.starts_with(['.', '[']) { "$" } else { "$." } } else { "" };
+                    c.key = format!("{prefix}{dollar}{name}");
+                    changed = true;
+                }
+            }
+            let combo = egui::ComboBox::from_id_salt(id.with((i, "op"))).selected_text(c.op.label()).width(140.0).height(400.0).show_ui(ui, |ui| {
+                for op in Op::ALL {
+                    changed |= ui.selectable_value(&mut c.op, op, op.label()).changed();
+                }
+            });
+            named(&combo.response, &trf!("Comparison {}", "Comparação {}", i + 1));
+            let rest = ui.available_width() - 50.0;
+            if c.op.has_value() {
+                let example = match kind {
+                    Kind::Status => tr!("200 or 2xx", "200 ou 2xx"),
+                    Kind::Time => "500",
+                    _ => tr!("Value", "Valor"),
+                };
+                changed |= VarEdit::line(&mut c.value, scope, id.with((i, "v")), example).width(rest).label(&trf!("Expected {}", "Esperado {}", i + 1)).show(ui).changed();
+            }
+            if icon_button(ui, "✖", tr!("Remove line", "Remover linha")).clicked() {
+                remove = Some(i);
+            }
+        });
+        if let Err(e) = c.valid().as_ref().map_err(|e| e.as_str()).map(|_| ()).or_else(|e| if c.key == "$." || c.key == "header." { Ok(()) } else { Err(e) }) {
+            ui.label(RichText::new(e).small().color(p.red));
+        }
+    }
+    if let Some(i) = remove {
+        list.remove(i);
+        changed = true;
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button(tr!("➕ Add test", "➕ Adicionar teste")).clicked() {
+            list.push(match list.iter().any(|c| c.key == "status") {
+                false => Check::new("status", Op::Equals, "200"),
+                true => Check::new("$.", Op::Exists, ""),
+            });
+            changed = true;
+        }
+        match answer {
+            None => {
+                ui.label(RichText::new(tr!("Send the request once to pick from its response.", "Envie a request uma vez para escolher a partir da resposta.")).small().color(p.muted));
+            }
+            Some(a) => {
+                ui.menu_button(tr!("From the response", "A partir da resposta"), |ui| {
+                    ui.set_min_width(340.0);
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for c in checks::suggestions(a).into_iter().filter(|c| !list.iter().any(|o| o.key == c.key)).collect::<Vec<_>>() {
+                            let mut text = c.label(&c.value);
+                            if text.chars().count() > 70 {
+                                text = text.chars().take(70).chain(['…']).collect();
+                            }
+                            if ui.button(text).clicked() {
+                                list.push(c);
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            }
         }
     });
     changed
@@ -300,7 +431,7 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
             if ui.add(egui::Button::new(text).min_size(vec2(106.0, 30.0))).clicked() {
                 actions.push(Action::Cancel(req.id));
             }
-        } else if primary_button(ui, if ws { tr!("Connect", "Conectar") } else { tr!("Send", "Enviar") }, 106.0).on_hover_text("Ctrl+Enter").clicked() {
+        } else if primary_button(ui, if ws { tr!("Connect", "Conectar") } else { tr!("Send", "Enviar") }, 106.0).on_hover_text(keys!("Enter")).clicked() {
             actions.push(Action::Send(req.id));
         }
     });

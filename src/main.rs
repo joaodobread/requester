@@ -8,6 +8,9 @@ fn main() -> eframe::Result {
         requester::mcp::run(dir);
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("test") {
+        std::process::exit(requester::terminal::test(&dir, std::env::args().skip(2)));
+    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/requester.png")).expect("assets/requester.png");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

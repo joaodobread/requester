@@ -56,3 +56,11 @@ macro_rules! trf {
         }
     };
 }
+
+/// O atalho como se escreve neste sistema.
+#[macro_export]
+macro_rules! keys {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") { concat!("Cmd+", $key) } else { concat!("Ctrl+", $key) }
+    };
+}

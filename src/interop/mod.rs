@@ -4,9 +4,10 @@ pub mod insomnia;
 pub mod openapi;
 pub mod postman;
 
-use crate::model::{Environment, KeyValue, Node, Workspace};
+use crate::model::{Environment, KeyValue, Node, Workspace, Suite};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// Formato próprio: preserva tudo que o app sabe representar.
@@ -20,13 +21,15 @@ pub struct Bundle {
     pub environments: Vec<Environment>,
     #[serde(default)]
     pub globals: Vec<KeyValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suites: Vec<Suite>,
 }
 
 const FORMAT: &str = "requester";
 
 impl Bundle {
     pub fn new(items: Vec<Node>, environments: Vec<Environment>, globals: Vec<KeyValue>) -> Self {
-        Self { format: FORMAT.into(), version: crate::model::WORKSPACE_VERSION, items, environments, globals }
+        Self { format: FORMAT.into(), version: crate::model::WORKSPACE_VERSION, items, environments, globals, suites: vec![] }
     }
 }
 
@@ -35,6 +38,7 @@ pub struct Imported {
     pub items: Vec<Node>,
     pub environments: Vec<Environment>,
     pub globals: Vec<KeyValue>,
+    pub suites: Vec<Suite>,
     pub warnings: Vec<String>,
 }
 
@@ -46,6 +50,9 @@ impl Imported {
         let mut parts = vec![plural(ids.len(), "request", "requests")];
         if !self.environments.is_empty() {
             parts.push(plural(self.environments.len(), tr!("environment", "ambiente"), tr!("environments", "ambientes")));
+        }
+        if !self.suites.is_empty() {
+            parts.push(plural(self.suites.len(), tr!("test suite", "suíte de testes"), tr!("test suites", "suítes de testes")));
         }
         let mut out = trf!("Imported: {}", "Importado: {}", parts.join(tr!(" and ", " e ")));
         // Quem importa uma coleção de terceiros precisa saber que ela traz código.
@@ -59,9 +66,18 @@ impl Imported {
 
     /// Acrescenta ao workspace sem substituir nada que já exista.
     pub fn merge_into(mut self, ws: &mut Workspace, parent: Option<Uuid>) {
+        let mut ids = HashMap::new();
         for mut node in self.items {
+            let (mut old, mut new) = (vec![], vec![]);
+            node.ids(&mut old);
             node.refresh_ids();
+            node.ids(&mut new);
+            ids.extend(old.into_iter().zip(new));
             ws.insert(parent, node);
+        }
+        for suite in self.suites {
+            let steps = suite.steps.iter().filter_map(|s| ids.get(s).copied()).collect();
+            ws.suites.push(Suite { id: Uuid::new_v4(), steps, ..suite });
         }
         for env in &mut self.environments {
             env.id = Uuid::new_v4();
@@ -132,6 +148,7 @@ pub fn import_from(text: &str, source: Option<&url::Url>) -> Result<Imported, St
             items: bundle.items,
             environments: bundle.environments,
             globals: bundle.globals,
+            suites: bundle.suites,
             warnings: vec![],
         });
     }

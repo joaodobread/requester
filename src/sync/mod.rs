@@ -259,11 +259,18 @@ pub fn export(ws: &Workspace) -> Snapshot {
         redact_list(&mut e.variables, "");
         out.insert(file("environments", e.id), value(&e));
     }
+    for s in &ws.suites {
+        out.insert(file("suites", s.id), value(s));
+    }
     let mut globals = ws.globals.clone();
     redact_list(&mut globals, "");
     out.insert(GLOBALS.into(), json!({"variables": value(globals)}));
     let environments: Value = ws.environments.iter().map(|e| e.id.to_string()).collect();
-    out.insert(ROOT.into(), json!({"items": ids(&ws.items), "environments": environments}));
+    let mut root = json!({"items": ids(&ws.items), "environments": environments});
+    if !ws.suites.is_empty() {
+        root["suites"] = ws.suites.iter().map(|s| s.id.to_string()).collect();
+    }
+    out.insert(ROOT.into(), root);
     out.insert(MARKER.into(), marker());
     out
 }
@@ -321,6 +328,13 @@ pub fn apply(ws: &mut Workspace, files: &Snapshot) -> Result<(), String> {
             environments.push(e);
         }
     }
+    let mut suites = vec![];
+    for id in id_list(&root["suites"]) {
+        let path = file("suites", id);
+        if files.contains_key(&path) {
+            suites.push(Suite { id, ..parse(files, &path)? });
+        }
+    }
     let mut globals: Vec<KeyValue> = match files.get(GLOBALS) {
         Some(v) => serde_json::from_value(v["variables"].clone()).map_err(|e| trf!("Invalid file in the repository ({GLOBALS}): {e}", "Arquivo inválido no repositório ({GLOBALS}): {e}"))?,
         None => vec![],
@@ -332,7 +346,7 @@ pub fn apply(ws: &mut Workspace, files: &Snapshot) -> Result<(), String> {
         ws.active_env = environments.first().map(|e: &Environment| e.id);
     }
     ws.active_env = ws.active_env.filter(|id| environments.iter().any(|e| e.id == *id));
-    (ws.items, ws.environments, ws.globals) = (items, environments, globals);
+    (ws.items, ws.environments, ws.globals, ws.suites) = (items, environments, globals, suites);
 
     // Um rascunho foi feito sobre a versão antiga: leva junto o que mudou por baixo dele,
     // senão o próximo Ctrl+S desfaria a mudança do outro computador.

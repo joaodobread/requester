@@ -122,6 +122,8 @@ fn redirects_cookies_timeout_and_refused() {
     s.timeout_secs = 1;
     r.url = format!("http://127.0.0.1:{port}/hang");
     assert!(finish(&send(&mut e, &r, &s)).unwrap_err().contains("Timed out"));
+    // O Windows insiste por uns 2 s antes de dizer que a conexão foi recusada.
+    s.timeout_secs = 20;
     r.url = "http://127.0.0.1:1/".into();
     let err = finish(&send(&mut e, &r, &s)).unwrap_err();
     assert!(err.contains("refused"), "{err}");
@@ -170,6 +172,8 @@ fn websocket_echo_and_close() {
 }
 
 /// O comando copiado precisa produzir, no curl real, o mesmo corpo que o app envia.
+/// Ele é escrito para shells Unix; no Windows, a passagem até o `sh` altera as barras.
+#[cfg(unix)]
 #[test]
 fn exported_command_matches_what_the_app_sends() {
     if std::process::Command::new("curl").arg("--version").output().is_err() {
