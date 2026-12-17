@@ -50,6 +50,11 @@ impl<'a> VarEdit<'a> {
         Self { text, scope, id, hint: "", syntax, rows: Some(rows), width: f32::INFINITY, label: tr!("Body", "Corpo") }
     }
 
+    pub fn syntax(mut self, syntax: Syntax) -> Self {
+        self.syntax = syntax;
+        self
+    }
+
     pub fn width(mut self, width: f32) -> Self {
         self.width = width;
         self

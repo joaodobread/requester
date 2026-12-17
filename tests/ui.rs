@@ -829,3 +829,24 @@ fn settings_explain_how_to_connect_an_llm() {
     click(&mut h, "Let an LLM read, create and send requests");
     assert!(!h.state().ws.settings.mcp && h.query_by_label("Copy JSON").is_none());
 }
+
+#[test]
+fn url_parts_have_their_own_colors() {
+    let url = "{{url}}/v2/lojas/:id/authenticate?lang=pt-br&desde=$pastDate(7d)&t={{nada}}";
+    let mut r = Request { name: "Autenticar".into(), url: url.into(), ..Default::default() };
+    requester::urlparts::params_from_url(&mut r);
+    requester::urlparts::sync_path_params(&mut r);
+    let id = r.id;
+    let mut ws = Workspace { items: vec![Node::Request(Box::new(r))], open_tabs: vec![id], active_tab: Some(id), globals: vec![KeyValue::new("url", "https://h")], ..Default::default() };
+    for dark in [true, false] {
+        ws.settings.dark = dark;
+        let (mut h, _d) = start(Some(ws.clone()));
+        let colors = h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == url => Some(t.galley.job.sections.iter().map(|s| s.format.color).collect::<std::collections::HashSet<_>>().len()),
+            _ => None,
+        });
+        // Texto, variável, variável sem valor, separador, nome, valor e `:id`.
+        assert_eq!(colors, Some(7));
+        shot(&mut h, if dark { "url-escuro" } else { "url-claro" });
+    }
+}

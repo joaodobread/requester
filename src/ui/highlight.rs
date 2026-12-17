@@ -1,6 +1,7 @@
 //! Cores de sintaxe e de variáveis, e a indentação de JSON.
 
 use super::theme::{Palette, palette};
+use crate::urlparts;
 use crate::vars::{Scope, Segment, parse};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
@@ -9,6 +10,7 @@ use std::ops::Range;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Syntax {
     Plain,
+    Url,
     Json,
     Xml,
     GraphQl,
@@ -24,6 +26,7 @@ fn tokens(text: &str, syntax: Syntax, p: &Palette) -> Spans {
     match syntax {
         Syntax::Plain => return out,
         Syntax::Js => return js_tokens(text, p),
+        Syntax::Url => return url_tokens(text, p),
         _ => {}
     }
     while i < b.len() {
@@ -80,6 +83,43 @@ fn tokens(text: &str, syntax: Syntax, p: &Palette) -> Spans {
             }
         };
         out.push((start..i, color));
+    }
+    out
+}
+
+/// Nome e valor da query com as cores de chave e texto do JSON; `:id` em destaque.
+fn url_tokens(text: &str, p: &Palette) -> Spans {
+    // Os trechos abaixo são fatias de `text`.
+    let at = |s: &str| s.as_ptr() as usize - text.as_ptr() as usize;
+    let mut out: Spans = vec![];
+    let (base, query, fragment) = urlparts::split(text);
+    if let Some(i) = base.find("://").filter(|i| base[..*i].bytes().all(|b| b.is_ascii_alphanumeric())) {
+        out.push((0..i + 3, p.muted));
+    }
+    for seg in parse(base, true) {
+        if let Segment::Literal(s) = seg {
+            for (name, _) in urlparts::path_pieces(s).into_iter().filter(|(_, param)| *param) {
+                out.push((at(name) - 1..at(name) + name.len(), p.orange));
+            }
+        }
+    }
+    if let Some(query) = query {
+        out.push((base.len()..base.len() + 1, p.muted));
+        for (name, value) in urlparts::query_pairs(query) {
+            let start = at(name);
+            if start > at(query) {
+                out.push((start - 1..start, p.muted));
+            }
+            let end = start + name.len();
+            out.push((start..end, p.blue));
+            if let Some(value) = value {
+                out.push((end..end + 1, p.muted));
+                out.push((end + 1..end + 1 + value.len(), p.green));
+            }
+        }
+    }
+    if !fragment.is_empty() {
+        out.push((at(fragment)..text.len(), p.muted));
     }
     out
 }
@@ -336,11 +376,24 @@ mod tests {
     }
 
     #[test]
+    fn colors_the_parts_of_a_url() {
+        let p = palette(true);
+        let url = "https://h/{{v}}/u/:id?lang=pt-br&d={{x}}&ok#f";
+        let parts: Vec<_> = tokens(url, Syntax::Url, p).into_iter().map(|(r, c)| (&url[r], c)).collect();
+        let m = p.muted;
+        let (n, v) = (p.blue, p.green);
+        assert_eq!(
+            parts,
+            [("https://", m), (":id", p.orange), ("?", m), ("lang", n), ("=", m), ("pt-br", v), ("&", m), ("d", n), ("=", m), ("{{x}}", v), ("&", m), ("ok", n), ("#f", m)]
+        );
+    }
+
+    #[test]
     fn never_panics_and_covers_the_text() {
         let p = palette(true);
         let s = Scope { bare: true, ..Default::default() };
-        for t in ["", "\"", "\"\\", "\"é\\é", "{{a}} é <a", "{\"a\":\"{{b}}\",1}", "$", "#", "-", "<!-- é", "\"\\\n\"", "`a\n\\é`/*é", "'\\", "a.delete(1.5e3)//é\n", "/"] {
-            for syn in [Syntax::Plain, Syntax::Json, Syntax::Xml, Syntax::GraphQl, Syntax::Js] {
+        for t in ["", "\"", "\"\\", "\"é\\é", "{{a}} é <a", "{\"a\":\"{{b}}\",1}", "$", "#", "-", "<!-- é", "\"\\\n\"", "`a\n\\é`/*é", "'\\", "a.delete(1.5e3)//é\n", "/", "?", "&", "é://é/:é?é=é&&=&x#é", "a?b={{c}}&{{d}}=$uuid&", "#?&", "?a&?b=c=d"] {
+            for syn in [Syntax::Plain, Syntax::Url, Syntax::Json, Syntax::Xml, Syntax::GraphQl, Syntax::Js] {
                 let j = job(t, tokens(t, syn, p), expressions(t, &s, true, p), &[], FontId::default(), p);
                 assert_eq!(j.text, t);
             }

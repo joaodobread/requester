@@ -282,7 +282,7 @@ fn address_bar(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope, busy: bool
 
         let example = if ws { tr!("wss://example.com/socket", "wss://exemplo.com/socket") } else { tr!("https://api.example.com/users/:id  or paste a cURL", "https://api.exemplo.com/users/:id  ou cole um cURL") };
         let width = ui.available_width() - 130.0;
-        let url = VarEdit::line(&mut req.url, scope, url_id, example).width(width).label("URL").show(ui);
+        let url = VarEdit::line(&mut req.url, scope, url_id, example).syntax(Syntax::Url).width(width).label("URL").show(ui);
         if url.changed() {
             changed = true;
             let lower = req.url.trim_start().to_lowercase();
@@ -318,7 +318,7 @@ fn params(ui: &mut Ui, id: Id, req: &mut Request, scope: &Scope) -> bool {
         for name in &names {
             let Some(row) = req.path_params.iter_mut().find(|r| &r.key == name) else { continue };
             ui.horizontal(|ui| {
-                let label = ui.label(RichText::new(format!(":{name}")).monospace().color(p.known));
+                let label = ui.label(RichText::new(format!(":{name}")).monospace().color(p.orange));
                 ui.add_space((150.0 - label.rect.width()).max(0.0));
                 changed |= VarEdit::line(&mut row.value, scope, id.with(("caminho", name)), tr!("Value", "Valor"))
                     .label(name)
