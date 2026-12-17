@@ -101,7 +101,8 @@ impl Target {
         let opening = async move {
             let response = request.send().await.map_err(|e| {
                 let detail = chain(&e).to_lowercase();
-                let connected = !["connection refused", "dns", "certificate", "timed out", "unreachable"].iter().any(|t| detail.contains(t));
+                // Textos das bibliotecas: os do sistema mudam com o sistema e o idioma.
+                let connected = !["tcp connect error", "dns error", "certificate", "timed out"].iter().any(|t| detail.contains(t));
                 let text = explain(e);
                 if !connected {
                     return text;
