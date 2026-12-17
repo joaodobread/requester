@@ -5,6 +5,7 @@ use crate::curl;
 use crate::i18n::Lang;
 use crate::model::*;
 use crate::vars::{GENERATORS, Scope, generate};
+use crate::update;
 use egui::{Context, Id, Modal, RichText, ScrollArea, TextEdit, Ui, vec2};
 use uuid::Uuid;
 
@@ -25,6 +26,8 @@ pub enum Dialog {
     Generators,
     Protos,
     Settings,
+    /// Com a versão nova.
+    Update(String),
     Sync(sync::Form),
     /// Suíte, ou pasta cujos testes rodam. O texto filtra o que adicionar.
     Tests(Uuid, String),
@@ -75,6 +78,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync:
         Dialog::Sync(form) => changed = sync::dialog(ui, ws, sync, form, actions, &mut close),
         Dialog::Tests(id, search) => changed = suites::dialog(ui, ws, *id, search, run, actions, &mut close),
         Dialog::Docs(view) => docs::dialog(ui, view, actions, &mut close),
+        Dialog::Update(version) => new_version(ui, version, actions, &mut close),
         Dialog::Settings => changed = settings(ui, &mut ws.settings, actions, &mut close),
     });
     if close || response.should_close() {
@@ -438,6 +442,37 @@ fn program() -> String {
     }
 }
 
+fn new_version(ui: &mut Ui, version: &str, actions: &mut Vec<Action>, close: &mut bool) {
+    kit::width(ui, Size::M);
+    kit::title(ui, &trf!("Version {version} is available", "A versão {version} está disponível"), close);
+    ui.label(trf!("You have {}. Your requests stay as they are.", "Você tem a {}. Suas requests continuam como estão.", update::CURRENT));
+    let command = update::command();
+    match command {
+        Some(c) => {
+            ui.label(tr!("Run this in a terminal, then open Requester again:", "Rode isto em um terminal e depois abra o Requester de novo:"));
+            ui.horizontal(|ui| {
+                if kit::icon_button(ui, icon::COPY, tr!("Copy command", "Copiar comando")).clicked() {
+                    ui.ctx().copy_text(c.to_owned());
+                    actions.push(Action::Toast(tr!("Copied. Run it in a terminal", "Copiado. Rode em um terminal").into()));
+                }
+                ui.add(egui::Label::new(RichText::new(c).monospace()).wrap());
+            });
+        }
+        None => drop(ui.label(tr!("Download the file for your system, close Requester, and install it over this version.", "Baixe o arquivo do seu sistema, feche o Requester e instale por cima desta versão."))),
+    }
+    kit::footer(ui, |ui| {
+        let text = if command.is_some() { tr!("See what changed", "Ver o que mudou") } else { tr!("Download", "Baixar") };
+        if kit::primary(ui, text).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(update::page(version)));
+            *close = true;
+        }
+        if ui.button(tr!("Skip this version", "Pular esta versão")).clicked() {
+            actions.push(Action::SkipUpdate(version.to_owned()));
+            *close = true;
+        }
+    });
+}
+
 fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mut bool) -> bool {
     kit::width(ui, Size::M);
     kit::title(ui, tr!("Settings", "Configurações"), close);
@@ -502,6 +537,17 @@ fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mu
                 actions.push(Action::Toast(tr!("Copied. Paste it in the app's MCP settings", "Copiado. Cole nas configurações de MCP do app").into()));
             }
         });
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.check_updates, tr!("Tell me about new versions", "Avisar sobre versões novas"));
+        if ui.button(tr!("Check now", "Procurar agora")).clicked() {
+            actions.push(Action::CheckUpdate);
+        }
+        ui.label(RichText::new(format!("Requester {}", update::CURRENT)).small().color(pal(ui).muted));
+    });
+    if s.check_updates {
+        kit::help(ui, tr!("Asks GitHub once a day. None of your data is sent.", "Pergunta ao GitHub uma vez por dia. Nenhum dado seu é enviado."));
     }
     ui.separator();
     let path = crate::storage::default_dir();

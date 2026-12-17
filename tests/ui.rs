@@ -1461,3 +1461,28 @@ fn the_environment_list_shows_more_and_says_so() {
     assert_eq!(h.state().ws.active_env, Some(many[32].id));
     assert!(h.query_by_label("Ambiente 34").is_none(), "escolher fecha a lista");
 }
+
+#[test]
+fn a_new_version_is_announced_until_skipped() {
+    let (mut h, dir) = start(Some(sample(1)));
+    assert!(h.query_by_label("Update").is_none() && h.state().ws.settings.check_updates);
+    h.state_mut().latest = Some("9.1.0".into());
+    h.run_steps(3);
+    shot(&mut h, "versao-barra");
+    click(&mut h, "Update");
+    assert!(h.query_by_label("Version 9.1.0 is available").is_some());
+    shot(&mut h, "versao");
+    click(&mut h, "Download");
+    assert!(h.query_by_label("Version 9.1.0 is available").is_none());
+    click(&mut h, "Update");
+    click(&mut h, "Skip this version");
+    assert!(h.query_by_label("Update").is_none());
+    h.state_mut().save_now();
+    assert_eq!(App::new(&dir.0).unwrap().ws.settings.skipped_version, "9.1.0");
+    // A seguinte aparece.
+    h.state_mut().latest = Some("9.2.0".into());
+    h.run_steps(3);
+    assert!(h.query_by_label("Update").is_some());
+    click(&mut h, "Settings");
+    shot(&mut h, "versao-config");
+}

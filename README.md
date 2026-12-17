@@ -54,6 +54,18 @@ sudo apt update && sudo apt install requester
 
 The `.deb` needs Ubuntu 22.04, Debian 12 or newer, on x86-64.
 
+### Linux without sudo
+
+Installs, or updates, only for your user, on Debian, Ubuntu and derivatives:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/joaodobread/requester/main/packaging/install-user.sh | sh
+```
+
+### Updates
+
+When there is a new version, an **Update** button appears in the top bar and says how to install it. The app asks GitHub once a day, without sending any of your data; you can turn this off in the settings.
+
 ## Build from source
 
 You need Rust 1.91 or newer and a C compiler.

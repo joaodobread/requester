@@ -18,5 +18,6 @@ pub mod storage;
 pub mod sync;
 pub mod ui;
 pub mod terminal;
+pub mod update;
 pub mod urlparts;
 pub mod vars;

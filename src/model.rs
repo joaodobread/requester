@@ -373,6 +373,10 @@ pub struct Settings {
     pub mcp: bool,
     /// A LLM recebe os valores secretos em vez de `[hidden]`.
     pub mcp_secrets: bool,
+    /// Procura versão nova uma vez por dia.
+    pub check_updates: bool,
+    /// A versão que a pessoa não quer ver de novo.
+    pub skipped_version: String,
 }
 
 impl Default for Settings {
@@ -390,6 +394,8 @@ impl Default for Settings {
             run_scripts: true,
             mcp: true,
             mcp_secrets: false,
+            check_updates: true,
+            skipped_version: String::new(),
         }
     }
 }

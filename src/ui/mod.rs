@@ -30,6 +30,7 @@ use crate::interop::{self, Bundle, insomnia, postman};
 use crate::model::*;
 use crate::answers::Answer;
 use crate::proto::{ProtoSet, files};
+use crate::update;
 use crate::prepare::{Payload, Prepared, needs, prepare, prepare_with};
 use crate::script::{self, Input, Outcome, Phase, ScriptJob, Session};
 use crate::storage::{Storage, write_private};
@@ -124,6 +125,9 @@ pub(crate) enum Action {
     Variables,
     Settings,
     ClearCookies,
+    CheckUpdate,
+    ShowUpdate,
+    SkipUpdate(String),
     AskSync,
     SyncNow(crate::sync::Choices),
     SyncForget,
@@ -157,6 +161,8 @@ enum FileEvent {
     /// Schema de um endereço, do servidor ou guardado.
     Schema(String, Result<Schema, String>),
     Methods(String, Result<(), String>),
+    /// `true`: a pessoa pediu, então a resposta aparece mesmo sem novidade.
+    Update(bool, Result<Option<String>, String>),
     Protos(Option<Uuid>, Result<(ProtoSet, Option<String>), String>),
 }
 
@@ -195,6 +201,9 @@ pub struct App {
     preview: Option<Preview>,
     graphql: graphql::State,
     proto: proto::State,
+    /// Última versão publicada, e quando se perguntou por ela.
+    pub latest: Option<String>,
+    update_asked: Option<Instant>,
 }
 
 impl App {
@@ -221,6 +230,8 @@ impl App {
             preview: None,
             graphql: Default::default(),
             proto: Default::default(),
+            latest: None,
+            update_asked: None,
         };
         app.ws.servers.keep_in(dir.join("schemas"));
         set_lang(app.ws.settings.language);
@@ -346,6 +357,7 @@ impl App {
                 FileEvent::Import(_) => {}
                 FileEvent::Schema(address, result) => self.graphql.loaded(address, result),
                 FileEvent::Methods(address, result) => self.proto.loaded(address, result),
+                FileEvent::Update(asked, result) => self.told_version(asked, result),
                 FileEvent::Protos(request, Ok((set, warning))) => self.add_protos(request, set, warning),
                 FileEvent::Protos(_, Err(e)) => self.toast(trf!("Could not import the .proto files: {e}", "Não foi possível importar os arquivos .proto: {e}"), true),
                 FileEvent::Downloaded(result) => match result {
@@ -494,6 +506,13 @@ impl App {
                     }
                 });
                 ui.add_space(8.0);
+                if let Some(v) = self.latest.as_ref().filter(|v| **v != self.ws.settings.skipped_version) {
+                    let tip = trf!("Version {v} is available", "A versão {v} está disponível");
+                    if kit::action_in(ui, icon::DOWNLOAD_SIMPLE, tr!("Update", "Atualizar"), p.accent).on_hover_text(tip).clicked() {
+                        actions.push(Action::ShowUpdate);
+                    }
+                    ui.add_space(8.0);
+                }
                 // O resto da barra é a porta de entrada da busca.
                 let left = ui.available_width();
                 let size = vec2((left - 8.0).clamp(60.0, 460.0), kit::CONTROL);
@@ -1131,6 +1150,16 @@ impl App {
                 self.engine.clear_cookies();
                 self.toast(tr!("Cookies cleared", "Cookies apagados"), false);
             }
+            Action::CheckUpdate => self.ask_version(ctx, true),
+            Action::ShowUpdate => {
+                if let Some(v) = self.latest.clone() {
+                    self.dialog = Dialog::Update(v);
+                }
+            }
+            Action::SkipUpdate(version) => {
+                self.ws.settings.skipped_version = version;
+                self.touch();
+            }
             Action::ClearHistory => {
                 self.ws.history.clear();
                 self.touch();
@@ -1208,6 +1237,38 @@ impl App {
                 ctx.request_repaint();
             }
         });
+    }
+
+    /// Só a janela chama isto: no MCP e no terminal não há quem veja o aviso.
+    fn watch_version(&mut self, ctx: &egui::Context) {
+        if self.ws.settings.check_updates && self.update_asked.is_none_or(|t| t.elapsed() >= update::EVERY) {
+            self.ask_version(ctx, false);
+            ctx.request_repaint_after(update::EVERY);
+        }
+    }
+
+    fn ask_version(&mut self, ctx: &egui::Context, asked: bool) {
+        self.update_asked = Some(Instant::now());
+        let (tx, ctx, proxy) = (self.files.0.clone(), ctx.clone(), self.ws.settings.proxy.clone());
+        self.engine.spawn(async move {
+            let _ = tx.send(FileEvent::Update(asked, update::latest(proxy).await));
+            ctx.request_repaint();
+        });
+    }
+
+    fn told_version(&mut self, asked: bool, result: Result<Option<String>, String>) {
+        match result {
+            Ok(found) => {
+                self.latest = found.filter(|v| update::newer(v, update::CURRENT));
+                match &self.latest {
+                    Some(v) if asked => self.dialog = Dialog::Update(v.clone()),
+                    None if asked => self.toast(trf!("You have the latest version, {}", "Você tem a última versão, {}", update::CURRENT), false),
+                    _ => {}
+                }
+            }
+            Err(e) if asked => self.toast(trf!("Could not look for a new version: {e}", "Não foi possível procurar uma versão nova: {e}"), true),
+            Err(_) => {}
+        }
     }
 
     pub(crate) fn load_methods(&mut self, ctx: &egui::Context, id: Uuid) {
@@ -1626,6 +1687,7 @@ impl eframe::App for Window {
                 app.toast(trf!("LLM access is unavailable: {e}", "O acesso da LLM não está disponível: {e}"), true);
             }
         }
+        app.watch_version(ctx);
         app.ui(ctx);
     }
 

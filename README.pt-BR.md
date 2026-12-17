@@ -33,6 +33,18 @@ sudo apt update && sudo apt install requester
 
 O `.deb` precisa do Ubuntu 22.04, do Debian 12 ou mais novo, em x86-64.
 
+### Linux sem sudo
+
+Instala, ou atualiza, só para o seu usuário, no Debian, no Ubuntu e derivados:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/joaodobread/requester/main/packaging/install-user.sh | sh
+```
+
+### Atualizações
+
+Quando sai uma versão nova, o botão **Atualizar** aparece na barra de cima e diz como instalar. O app pergunta ao GitHub uma vez por dia, sem enviar nenhum dado seu; dá para desligar nas configurações.
+
 ## Compilar
 
 Precisa do Rust 1.91 ou mais novo e de um compilador C.
@@ -246,6 +258,7 @@ OAuth 2 e gRPC-Web. Ao importar, o app avisa o que ficou de fora.
 | `src/proto/`, `src/ui/proto.rs` | arquivos `.proto`, reflexão e chamada gRPC; métodos e mensagem |
 | `src/mcp.rs`, `src/ui/llm.rs` | servidor MCP e as suas ferramentas |
 | `src/sync/` | sincronização: arquivos sem segredos, junção de mudanças e git |
+| `src/update.rs` | aviso de versão nova |
 | `src/i18n.rs` | idiomas; os textos ficam no lugar de uso, com `tr!` e `trf!` |
 | `src/engine.rs` | envio HTTP, SSE e WebSocket; o gRPC sai por `src/proto/grpc.rs` |
 | `src/curl.rs`, `src/interop/` | importação e exportação |
