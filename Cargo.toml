@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.91"
 description = "Native API client: HTTP, GraphQL, SSE and WebSocket"
 repository = "https://github.com/joaodobread/requester"
+license = "MIT"
 publish = false
 
 [dependencies]

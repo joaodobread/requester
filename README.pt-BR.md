@@ -175,3 +175,7 @@ git tag v0.1.0 && git push origin v0.1.0
 ```
 
 O GitHub Actions testa, gera o `.deb`, cria a release e atualiza o repositório apt. Antes da primeira, o dono do repositório roda `./packaging/setup-apt.sh` uma vez, para criar a chave de assinatura.
+
+## Licença
+
+[MIT](LICENSE)

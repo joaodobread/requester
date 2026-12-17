@@ -13,6 +13,7 @@ install -Dm755 "$bin" "$root/usr/bin/requester"
 install -Dm644 assets/requester.svg "$root/usr/share/icons/hicolor/scalable/apps/requester.svg"
 install -Dm644 assets/requester.png "$root/usr/share/icons/hicolor/256x256/apps/requester.png"
 install -Dm644 packaging/requester.desktop "$root/usr/share/applications/requester.desktop"
+install -Dm644 LICENSE "$root/usr/share/doc/requester/copyright"
 
 # O binário abre as bibliotecas gráficas em tempo de execução, então nenhuma
 # ferramenta as descobre sozinha. A versão da libc sai dos símbolos usados.

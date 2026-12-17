@@ -64,3 +64,7 @@ The [Portuguese README](README.pt-BR.md) has the full reference for variables, s
 ## Releasing
 
 Change `version` in `Cargo.toml`, commit, and push the tag (`git tag v0.1.0 && git push origin v0.1.0`). GitHub Actions tests, builds the `.deb`, creates the release and updates the apt repository. Before the first one, the repository owner runs `./packaging/setup-apt.sh` once to create the signing key.
+
+## License
+
+[MIT](LICENSE)
