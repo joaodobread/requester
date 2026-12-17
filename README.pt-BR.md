@@ -105,6 +105,14 @@ Também valem os nomes antigos (`postman.setEnvironmentVariable`, `tests[...]`, 
 
 Os scripts não leem arquivos nem executam programas, mas podem ler suas variáveis e acessar a rede. Confira os scripts de coleções de terceiros antes de enviar, ou desligue tudo nas configurações. Um script que roda 10 s sem pausa é interrompido.
 
+## Sincronizar computadores
+
+**Sync**, na barra de cima, mantém dois ou mais computadores iguais por um repositório git, sem servidor. Crie um repositório **privado** e vazio, cole o endereço (`voce/requester-data` ou qualquer URL git) e faça o mesmo no outro computador. O app usa o `git` do sistema e o login que ele já tem (`gh auth login` ou chave SSH).
+
+- Sincroniza sozinho depois de salvar e a cada 5 minutos. Rascunhos, histórico e configurações ficam em cada computador.
+- Mudanças em campos diferentes se juntam. Se o mesmo campo mudou dos dois lados, você escolhe a versão.
+- **Segredos não são enviados**: senhas e tokens da aba Auth, e cabeçalhos, parâmetros, campos de formulário e variáveis com nome de segredo (`token`, `senha`, `key`…). O 🔒 nas tabelas de variáveis muda isso para cada uma. Corpos JSON, scripts e notas vão como estão.
+
 ## Atalhos
 
 | | |
@@ -134,6 +142,7 @@ OAuth 2, gRPC e um runner de coleções. Ao importar, o app avisa o que ficou de
 | `src/vars.rs` | variáveis e geradores |
 | `src/urlparts.rs`, `src/prepare.rs` | da request editável ao que vai para a rede |
 | `src/script/` | scripts: QuickJS em Rust e a API `pm` em `prelude.js` |
+| `src/sync/` | sincronização: arquivos sem segredos, junção de mudanças e git |
 | `src/i18n.rs` | idiomas; os textos ficam no lugar de uso, com `tr!` e `trf!` |
 | `src/engine.rs` | envio HTTP, SSE e WebSocket |
 | `src/curl.rs`, `src/interop/` | importação e exportação |

@@ -78,6 +78,7 @@ fn pairs(v: &Value, lost: &mut Lost) -> Vec<KeyValue> {
             enabled: p["disabled"] != true,
             key: template(&text(&p["name"]), lost),
             value: template(&text(&p["value"]), lost),
+            secret: None,
         })
         .filter(|kv| !kv.is_blank())
         .collect()

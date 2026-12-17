@@ -1,5 +1,5 @@
-use super::widgets::{hint, icon_button, kv_table, notes, pal, primary_button};
-use super::{Action, request};
+use super::widgets::{hint, icon_button, notes, pal, primary_button, variable_table};
+use super::{Action, request, sync};
 use crate::curl;
 use crate::i18n::Lang;
 use crate::model::*;
@@ -20,6 +20,7 @@ pub enum Dialog {
     SaveAs { id: Uuid, name: String, parent: Option<Uuid>, close: Option<Vec<Uuid>>, focus: bool },
     Generators,
     Settings,
+    Sync(sync::Form),
 }
 
 impl Dialog {
@@ -29,7 +30,7 @@ impl Dialog {
 }
 
 /// Devolve `true` se os dados mudaram.
-pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, actions: &mut Vec<Action>) -> bool {
+pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync::State, actions: &mut Vec<Action>) -> bool {
     if matches!(dialog, Dialog::None) {
         return false;
     }
@@ -50,6 +51,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, actions: &mu
             }
         }
         Dialog::Generators => generators(ui, actions, &mut close),
+        Dialog::Sync(form) => changed = sync::dialog(ui, ws, sync, form, actions, &mut close),
         Dialog::Settings => changed = settings(ui, &mut ws.settings, actions, &mut close),
     });
     if close || response.should_close() {
@@ -58,7 +60,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, actions: &mu
     changed
 }
 
-fn title(ui: &mut Ui, text: &str, close: &mut bool) {
+pub fn title(ui: &mut Ui, text: &str, close: &mut bool) {
     ui.horizontal(|ui| {
         ui.heading(text);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -128,13 +130,13 @@ fn environments(
                         }
                     });
                     ScrollArea::vertical().id_salt(env.id).max_height(height - 70.0).min_scrolled_height(height - 70.0).show(ui, |ui| {
-                        changed |= kv_table(ui, Id::new(env.id), &mut env.variables, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
+                        changed |= variable_table(ui, Id::new(env.id), &mut env.variables, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
                     });
                 }
                 None => {
                     ui.label(RichText::new(tr!("Always available, in any environment.", "Valem sempre, em qualquer ambiente.")).color(pal(ui).muted));
                     ScrollArea::vertical().id_salt("globais").max_height(height - 70.0).min_scrolled_height(height - 70.0).show(ui, |ui| {
-                        changed |= kv_table(ui, Id::new("globais"), &mut ws.globals, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
+                        changed |= variable_table(ui, Id::new("globais"), &mut ws.globals, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
                     });
                 }
             }
@@ -176,7 +178,7 @@ fn folder(ui: &mut Ui, ws: &mut Workspace, id: Uuid, close: &mut bool) -> bool {
     ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
         ui.label(RichText::new(tr!("Variables", "Variáveis")).strong());
         ui.label(RichText::new(tr!("Available to everything inside this folder.", "Disponíveis para tudo que está dentro desta pasta.")).small().color(pal(ui).muted));
-        changed |= kv_table(ui, Id::new(("pasta", id)), &mut f.variables, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
+        changed |= variable_table(ui, Id::new(("pasta", id)), &mut f.variables, &scope, (tr!("Variable", "Variável"), tr!("Value", "Valor")));
         ui.add_space(10.0);
         ui.label(RichText::new(tr!("Auth", "Autenticação")).strong());
         ui.label(RichText::new(tr!("Used by requests that inherit from the folder.", "Usada pelas requests que herdam da pasta.")).small().color(pal(ui).muted));

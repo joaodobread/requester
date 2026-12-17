@@ -5,6 +5,7 @@ mod highlight;
 mod request;
 mod response;
 mod sidebar;
+mod sync;
 mod theme;
 mod widgets;
 
@@ -83,6 +84,9 @@ pub(crate) enum Action {
     Variables,
     Settings,
     ClearCookies,
+    AskSync,
+    SyncNow(crate::sync::Choices),
+    SyncForget,
     ClearHistory,
     Restore(usize),
     Toast(String),
@@ -118,6 +122,7 @@ pub struct App {
     revealed_tab: Option<Uuid>,
     /// Sugestão de pasta ao salvar uma aba nova.
     last_folder: Option<Uuid>,
+    sync: sync::State,
 }
 
 impl App {
@@ -138,6 +143,7 @@ impl App {
             applied_theme: None,
             revealed_tab: None,
             last_folder: None,
+            sync: Default::default(),
         };
         set_lang(app.ws.settings.language);
         if let Some(notice) = loaded.notice {
@@ -162,6 +168,7 @@ impl App {
 
     fn touch(&mut self) {
         self.dirty_since.get_or_insert_with(Instant::now);
+        self.sync.changed();
     }
 
     pub fn save_now(&mut self) {
@@ -180,6 +187,7 @@ impl App {
         set_lang(self.ws.settings.language);
         let mut actions = vec![];
         self.poll(ctx);
+        self.poll_sync(ctx);
         self.shortcuts(ctx, &mut actions);
 
         let p = theme::palette(self.ws.settings.dark);
@@ -188,13 +196,13 @@ impl App {
         let side = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(8));
         egui::SidePanel::left("lateral").frame(side).default_width(270.0).width_range(200.0..=520.0).show(ctx, |ui| {
             if sidebar::show(ui, &mut self.ws, &mut self.sidebar, &mut actions) {
-                self.dirty_since.get_or_insert_with(Instant::now);
+                self.touch();
             }
         });
         let center = egui::Frame::new().fill(p.bg);
         egui::CentralPanel::default().frame(center).show(ctx, |ui| self.center(ui, &mut actions));
 
-        if dialogs::show(ctx, &mut self.dialog, &mut self.ws, &mut actions) {
+        if dialogs::show(ctx, &mut self.dialog, &mut self.ws, &self.sync, &mut actions) {
             self.touch();
         }
         self.show_toasts(ctx);
@@ -348,6 +356,9 @@ impl App {
                 {
                     self.ws.settings.dark = !dark;
                     self.touch();
+                }
+                if sync::button(ui, &self.ws, &self.sync) {
+                    actions.push(Action::AskSync);
                 }
                 if ui.button(tr!("$ Generators", "$ Geradores")).on_hover_text(tr!("Dynamic values, such as $uuid and $futureDate", "Valores dinâmicos, como $uuid e $futureDate")).clicked() {
                     actions.push(Action::Variables);
@@ -808,6 +819,9 @@ impl App {
             Action::Environments => self.dialog = Dialog::Environments(self.ws.active_env),
             Action::Variables => self.dialog = Dialog::Generators,
             Action::Settings => self.dialog = Dialog::Settings,
+            Action::AskSync => self.dialog = Dialog::Sync(Default::default()),
+            Action::SyncNow(choices) => self.start_sync(ctx, choices),
+            Action::SyncForget => self.sync.forget(),
             Action::ClearCookies => {
                 self.engine.clear_cookies();
                 self.toast(tr!("Cookies cleared", "Cookies apagados"), false);

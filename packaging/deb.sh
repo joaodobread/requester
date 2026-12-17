@@ -25,7 +25,7 @@ Architecture: $arch
 Maintainer: JoaoDoBread <38046340+joaodobread@users.noreply.github.com>
 Installed-Size: $(du -ks "$root/usr" | cut -f1)
 Depends: libc6 (>= $glibc), libgcc-s1, ca-certificates, libegl1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2
-Recommends: xdg-desktop-portal
+Recommends: xdg-desktop-portal, git
 Section: devel
 Priority: optional
 Homepage: https://github.com/joaodobread/requester

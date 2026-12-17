@@ -155,10 +155,10 @@ impl<'a> Spec<'a> {
             let key = text(&p["name"]);
             let required = p["required"] == true;
             match p["in"].as_str().unwrap_or_default() {
-                "query" => r.params.push(KeyValue { enabled: required, key, value: self.param_value(p) }),
+                "query" => r.params.push(KeyValue { enabled: required, key, value: self.param_value(p), secret: None }),
                 "path" => r.path_params.push(KeyValue::new(key, self.param_value(p))),
                 "header" if ["accept", "content-type", "authorization"].contains(&key.to_lowercase().as_str()) => {}
-                "header" => r.headers.push(KeyValue { enabled: required, key, value: self.param_value(p) }),
+                "header" => r.headers.push(KeyValue { enabled: required, key, value: self.param_value(p), secret: None }),
                 "cookie" if required => cookies.push(format!("{key}={}", self.param_value(p))),
                 "body" => {
                     let sample = self.sample(&p["schema"]);
@@ -444,7 +444,7 @@ fn set_form(body: &mut Body, parts: Vec<Part>, multipart: bool) {
         body.multipart = parts;
     } else {
         body.mode = BodyMode::Form;
-        body.form = parts.into_iter().map(|p| KeyValue { enabled: p.enabled, key: p.key, value: p.value }).collect();
+        body.form = parts.into_iter().map(|p| KeyValue { enabled: p.enabled, key: p.key, value: p.value, secret: None }).collect();
     }
 }
 

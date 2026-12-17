@@ -44,6 +44,14 @@ cargo run --release      # build and run
 cargo test
 ```
 
+## Sync between computers
+
+**Sync** in the top bar keeps two or more computers equal through a git repository, with no server. Create an empty **private** repository, paste its address (`you/requester-data` or any git URL) and do the same on the other computer. It uses the `git` on your system and the login it already has (`gh auth login` or an SSH key).
+
+- It syncs on its own after you save and every 5 minutes. Drafts, history and settings stay on each computer.
+- Changes to different fields are merged. If the same field changed on both sides, you choose the version.
+- **Secrets are not sent**: passwords and tokens in the auth tab, and headers, parameters, form fields and variables whose name looks secret (`token`, `password`, `key`…). Click 🔒 in the variable tables to change that for a variable. JSON bodies, scripts and notes are sent as they are.
+
 ## Your data
 
 Everything stays in `~/.local/share/requester/workspace.json`, readable only by your user. **Tokens and passwords are stored unencrypted**, and exported files include them too. `REQUESTER_DATA_DIR` changes the folder.

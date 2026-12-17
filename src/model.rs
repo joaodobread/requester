@@ -17,17 +17,20 @@ pub struct KeyValue {
     pub enabled: bool,
     pub key: String,
     pub value: String,
+    /// O valor fica fora da sincronização. Sem escolha, decide o nome (`token`, `senha`…).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
 }
 
 impl Default for KeyValue {
     fn default() -> Self {
-        Self { enabled: true, key: String::new(), value: String::new() }
+        Self { enabled: true, key: String::new(), value: String::new(), secret: None }
     }
 }
 
 impl KeyValue {
     pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { enabled: true, key: key.into(), value: value.into() }
+        Self { enabled: true, key: key.into(), value: value.into(), secret: None }
     }
 
     pub fn is_blank(&self) -> bool {
@@ -365,6 +368,7 @@ pub struct Workspace {
     pub active_env: Option<Uuid>,
     pub globals: Vec<KeyValue>,
     pub settings: Settings,
+    pub sync: Option<crate::sync::SyncConfig>,
     pub open_tabs: Vec<Uuid>,
     pub active_tab: Option<Uuid>,
     /// Edições ainda não salvas das abas abertas, pelo id da request. Uma que não
@@ -383,6 +387,7 @@ impl Default for Workspace {
             active_env: None,
             globals: vec![],
             settings: Settings::default(),
+            sync: None,
             open_tabs: vec![],
             active_tab: None,
             drafts: BTreeMap::new(),

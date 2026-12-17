@@ -72,6 +72,11 @@ impl Storage {
         }
     }
 
+    /// Cópia ao lado, antes de uma mudança grande.
+    pub fn backup(&self, ws: &Workspace, name: &str) -> io::Result<()> {
+        write_private(&self.path.with_file_name(name), &serde_json::to_vec(ws)?)
+    }
+
     pub fn save(&self, ws: &Workspace) -> io::Result<()> {
         if !self.writable() {
             return Ok(());

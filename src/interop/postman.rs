@@ -64,6 +64,7 @@ fn pairs(v: &Value) -> Vec<KeyValue> {
             enabled: p["disabled"] != true && p["enabled"] != false,
             key: if p["key"].is_null() { text(&p["id"]) } else { text(&p["key"]) },
             value: text(&p["value"]),
+            secret: (p["type"] == "secret").then_some(true),
         })
         .filter(|kv| !kv.is_blank())
         .collect()

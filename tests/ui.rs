@@ -650,3 +650,82 @@ fn dialogs_keep_their_size_and_notes_resize() {
     assert!((before - after - 80.0).abs() < 12.0, "{before} {after}");
     shot(&mut h, "notas");
 }
+
+#[test]
+fn two_computers_sync_and_resolve_a_conflict() {
+    let remote = Dir(std::env::temp_dir().join(format!("requester-remoto-{}", uuid::Uuid::new_v4())));
+    assert!(std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&remote.0).status().unwrap().success());
+    let idle = |h: &Harness<App>| h.query_by_label("Sync ✔").is_some();
+    let connect = |h: &mut Harness<App>| {
+        click(h, "Sync");
+        h.get_by_label("Repository").focus();
+        h.run_steps(2);
+        h.event(Event::Text(remote.0.to_str().unwrap().into()));
+        h.run_steps(3);
+        shot(h, "sync-conectar");
+        click(h, "Connect");
+        wait(h, "primeira sincronização", idle);
+        shot(h, "sync-conectado");
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+    };
+    let sync_now = |h: &mut Harness<App>| {
+        click(h, "Sync ✔");
+        click(h, "Sync now");
+        wait(h, "sincronização", |h| h.query_by_label("Sync ✔").is_some() || h.query_by_label("Conflicts").is_some());
+    };
+    let (mut a, _da) = start(Some(sample(1)));
+    let (mut b, _db) = start(None);
+    let id = a.state().ws.active_tab.unwrap();
+    let saved = |h: &Harness<App>| h.state().ws.request(id).unwrap().url.clone();
+    connect(&mut a);
+    connect(&mut b);
+    assert_eq!(saved(&a), saved(&b));
+    click(&mut b, "Sync ✔");
+    assert!(b.query_by_label("🔒 Local: token").is_some());
+    b.key_press(Key::Escape);
+    b.run_steps(4);
+    click(&mut a, "Environments");
+    assert!(a.query_by_label_contains("Secret: the value is not synced").is_some());
+    click(&mut a, "Local");
+    shot(&mut a, "sync-ambientes");
+    a.key_press(Key::Escape);
+    a.run_steps(4);
+
+    // Rascunho não vai; salvo, vai sozinho depois de alguns segundos.
+    click(&mut b, "API Loja");
+    click(&mut b, "Usuários");
+    click(&mut b, "Buscar usuário");
+    type_in(&mut a, "URL", "A");
+    a.state_mut().save_now();
+    sync_now(&mut a);
+    a.key_press(Key::Escape);
+    a.run_steps(4);
+    sync_now(&mut b);
+    b.key_press(Key::Escape);
+    b.run_steps(4);
+    assert!(!saved(&b).contains('A'));
+    a.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    a.run_steps(3);
+    let base = |h: &Harness<App>| h.state().ws.sync.clone().unwrap().base;
+    let before = base(&a);
+    for _ in 0..400 {
+        a.step();
+        std::thread::sleep(Duration::from_millis(20));
+        if base(&a) != before {
+            break;
+        }
+    }
+    assert_ne!(base(&a), before, "envio automático");
+
+    type_in(&mut b, "URL", "B");
+    b.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    b.run_steps(3);
+    sync_now(&mut b);
+    shot(&mut b, "sync-conflito");
+    assert!(b.query_by_label("Conflicts").is_some() && saved(&b).contains('B'));
+    click(&mut b, "Other computer");
+    click(&mut b, "Apply");
+    wait(&mut b, "resolvido", idle);
+    assert_eq!(saved(&a), saved(&b));
+}

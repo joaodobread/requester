@@ -8,6 +8,7 @@ pub mod model;
 pub mod prepare;
 pub mod script;
 pub mod storage;
+pub mod sync;
 pub mod ui;
 pub mod urlparts;
 pub mod vars;

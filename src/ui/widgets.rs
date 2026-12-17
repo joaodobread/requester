@@ -383,6 +383,15 @@ pub fn notes(ui: &mut Ui, id: Id, text: &mut String, default: Option<f32>, tip: 
 
 /// Tabela editável com uma linha em branco sempre disponível no fim.
 pub fn kv_table(ui: &mut Ui, id: Id, rows: &mut Vec<KeyValue>, scope: &Scope, hints: (&str, &str)) -> bool {
+    table(ui, id, rows, scope, hints, false)
+}
+
+/// Como a anterior, com a escolha de quais valores ficam fora da sincronização.
+pub fn variable_table(ui: &mut Ui, id: Id, rows: &mut Vec<KeyValue>, scope: &Scope, hints: (&str, &str)) -> bool {
+    table(ui, id, rows, scope, hints, true)
+}
+
+fn table(ui: &mut Ui, id: Id, rows: &mut Vec<KeyValue>, scope: &Scope, hints: (&str, &str), lock: bool) -> bool {
     let mut changed = false;
     let mut remove = None;
     let mut blank = KeyValue::default();
@@ -408,13 +417,25 @@ pub fn kv_table(ui: &mut Ui, id: Id, rows: &mut Vec<KeyValue>, scope: &Scope, hi
                 .label(&key_label)
                 .show(ui)
                 .changed();
-            let value_width = ui.available_width() - 34.0;
+            let value_width = ui.available_width() - if lock { 68.0 } else { 34.0 };
             edited |= VarEdit::line(&mut row.value, scope, id.with((i, "v")), hints.1)
                 .width(value_width - 16.0)
                 .label(&value_label)
                 .show(ui)
                 .changed();
             changed |= edited;
+            if lock && !is_blank {
+                let secret = crate::sync::is_secret(row);
+                let (icon, tip) = if secret {
+                    ("🔒", tr!("Secret: the value is not synced. Click to sync it", "Secreta: o valor não é sincronizado. Clique para sincronizar"))
+                } else {
+                    ("🔓", tr!("Synced. Click to keep the value on this computer", "Sincronizada. Clique para manter o valor neste computador"))
+                };
+                if icon_button(ui, icon, tip).clicked() {
+                    row.secret = Some(!secret);
+                    changed = true;
+                }
+            }
             if !is_blank && icon_button(ui, "✖", tr!("Remove line", "Remover linha")).clicked() {
                 remove = Some(i);
             }
