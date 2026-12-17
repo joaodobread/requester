@@ -12,7 +12,6 @@ use std::collections::HashMap;
 const INDENT: f32 = 20.0;
 
 pub struct View {
-    pub format: Format,
     page: Page,
     /// Para os links relativos.
     from: String,
@@ -25,19 +24,13 @@ pub struct View {
 
 impl View {
     pub fn new(format: Format, text: &str, from: &str) -> Self {
-        Self { format, page: page::read(format, text), from: from.to_owned(), heights: vec![], width: 0.0, images: HashMap::new() }
+        Self { page: page::read(format, text), from: from.to_owned(), heights: vec![], width: 0.0, images: HashMap::new() }
     }
 
     pub fn show(&mut self, ui: &mut Ui, id: Id) {
         if self.page.nodes.is_empty() {
-            let text = tr!("It is probably built by scripts, which don't run here. Open it in the browser.", "Ela deve ser montada por scripts, que não rodam aqui. Abra no navegador.");
-            kit::empty(ui, icon::BROWSER, tr!("This page has no text", "Esta página não tem texto"), text);
+            kit::empty(ui, icon::FILE_TEXT, tr!("No text to show", "Nenhum texto para mostrar"), "");
             return;
-        }
-        if self.format == Format::Html {
-            let note = tr!("Simplified: no styles, scripts or images from other addresses.", "Simplificada: sem estilos, scripts ou imagens de outros endereços.");
-            let title = if self.page.title.is_empty() { note.to_owned() } else { format!("{} · {note}", self.page.title) };
-            kit::help(ui, &title);
         }
         if self.page.cut {
             kit::help(ui, tr!("Too long: only the beginning is shown.", "Longa demais: só o começo aparece."));

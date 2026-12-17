@@ -67,7 +67,7 @@ cargo test
 - **Exporta:** formato próprio, coleção e ambiente do Postman, Insomnia v4, OpenAPI 3 e cURL.
 - **Chamada completa:** a aba **Prévia** mostra a URL, os cabeçalhos e o corpo com os valores no lugar das variáveis, antes de enviar. A aba **Enviado** da resposta mostra o que saiu.
 - **Comentários no corpo JSON:** `//` e `/* */` ficam na request e são removidos no envio, assim como a vírgula que sobrar depois do último item.
-- **Prévia da resposta:** HTML, Markdown, CSV, texto e imagens, na própria janela. Nada da página é executado nem baixado; um clique abre no navegador, com o visual completo.
+- **Prévia da resposta:** Markdown, CSV, texto e imagens, na própria janela. HTML mostra o código, e um clique abre a página no navegador.
 - **Scripts:** JavaScript antes do envio e depois da resposta, com a API `pm` do Postman.
 - **Idiomas:** inglês (padrão) e português. Troque em **⚙ → Language**.
 
