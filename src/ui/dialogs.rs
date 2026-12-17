@@ -408,8 +408,18 @@ fn generators(ui: &mut Ui, actions: &mut Vec<Action>, close: &mut bool) {
     });
 }
 
+/// Como outro programa inicia este.
+fn program() -> String {
+    let path = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // O Linux acrescenta isto quando o arquivo foi trocado por uma versão nova.
+    match path.trim_end_matches(" (deleted)") {
+        "" | "/usr/bin/requester" => "requester".into(),
+        p => p.into(),
+    }
+}
+
 fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mut bool) -> bool {
-    ui.set_width(480.0);
+    ui.set_width(520.0);
     title(ui, tr!("Settings", "Configurações"), close);
     let before = s.clone();
     ui.horizontal(|ui| {
@@ -448,6 +458,34 @@ fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mu
                 .margin(vec2(8.0, 5.0)),
         );
     });
+    ui.separator();
+    ui.label(RichText::new(tr!("LLM access (MCP)", "Acesso de LLM (MCP)")).strong());
+    ui.checkbox(&mut s.mcp, tr!("Let an LLM read, create and send requests", "Deixar uma LLM ler, criar e enviar requests"));
+    if s.mcp {
+        ui.checkbox(&mut s.mcp_secrets, tr!("Show it secret values too", "Mostrar a ela também os valores secretos"));
+        let note = if s.mcp_secrets {
+            RichText::new(tr!("Your tokens and passwords will go to the LLM's provider.", "Seus tokens e senhas irão para o provedor da LLM.")).color(pal(ui).orange)
+        } else {
+            RichText::new(tr!("It can send requests that use your tokens, but sees [hidden] in their place.", "Ela pode enviar requests que usam seus tokens, mas vê [hidden] no lugar deles.")).color(pal(ui).muted)
+        };
+        ui.label(note.small());
+        let program = program();
+        ui.horizontal(|ui| {
+            ui.label(tr!("To connect:", "Para conectar:"));
+            let word = if program.contains([' ', '\'', '"']) { format!("'{}'", program.replace('\'', "'\\''")) } else { program.clone() };
+            let command = format!("claude mcp add --scope user requester -- {word} mcp");
+            if ui.button(tr!("Copy Claude Code command", "Copiar comando do Claude Code")).on_hover_text(&command).clicked() {
+                ui.ctx().copy_text(command);
+                actions.push(Action::Toast(tr!("Copied. Run it in a terminal", "Copiado. Rode em um terminal").into()));
+            }
+            let config = serde_json::json!({"mcpServers": {"requester": {"command": program, "args": ["mcp"]}}});
+            let config = serde_json::to_string_pretty(&config).unwrap_or_default();
+            if ui.button(tr!("Copy JSON", "Copiar JSON")).on_hover_text(trf!("For other apps, such as Cursor\n{config}", "Para outros apps, como o Cursor\n{config}")).clicked() {
+                ui.ctx().copy_text(config);
+                actions.push(Action::Toast(tr!("Copied. Paste it in the app's MCP settings", "Copiado. Cole nas configurações de MCP do app").into()));
+            }
+        });
+    }
     ui.separator();
     let path = crate::storage::default_dir();
     ui.label(RichText::new(trf!("Your data stays only on this computer, unencrypted, in {}", "Seus dados ficam só neste computador, sem criptografia, em {}", path.display())).small().color(pal(ui).muted));

@@ -814,3 +814,18 @@ fn the_eye_changes_when_hiding() {
     shot(&mut h, "olho-visivel");
     assert!(!crossed(&h, "Hide"));
 }
+
+#[test]
+fn settings_explain_how_to_connect_an_llm() {
+    let (mut h, _d) = start(None);
+    click(&mut h, "Settings");
+    assert!(h.query_by_label_contains("sees [hidden]").is_some());
+    shot(&mut h, "mcp");
+    click(&mut h, "Copy Claude Code command");
+    let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t.ends_with(" mcp")));
+    assert!(copied || h.query_by_label("Copied. Run it in a terminal").is_some());
+    click(&mut h, "Show it secret values too");
+    assert!(h.state().ws.settings.mcp_secrets && h.query_by_label_contains("will go to the LLM's provider").is_some());
+    click(&mut h, "Let an LLM read, create and send requests");
+    assert!(!h.state().ws.settings.mcp && h.query_by_label("Copy JSON").is_none());
+}

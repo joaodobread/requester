@@ -85,34 +85,57 @@ fn hidden(kv: &KeyValue) -> bool {
     is_secret(kv) && literal(&kv.value)
 }
 
-fn redact_list(list: &mut [KeyValue]) -> bool {
+/// `to` fica no lugar de cada segredo.
+pub fn redact_list(list: &mut [KeyValue], to: &str) -> bool {
     let mut any = false;
     for kv in list.iter_mut().filter(|kv| hidden(kv)) {
-        kv.value.clear();
+        kv.value = to.to_owned();
         any = true;
     }
     any
 }
 
-fn redact_auth(a: &mut Auth) {
+pub fn redact_auth(a: &mut Auth, to: &str) {
     for field in [&mut a.password, &mut a.token, &mut a.value] {
         if literal(field) {
-            field.clear();
+            *field = to.to_owned();
         }
     }
 }
 
-fn redact(r: &mut Request) {
-    redact_auth(&mut r.auth);
-    redact_list(&mut r.headers);
-    redact_list(&mut r.path_params);
-    redact_list(&mut r.body.form);
+pub fn redact(r: &mut Request, to: &str) {
+    redact_auth(&mut r.auth, to);
+    redact_list(&mut r.headers, to);
+    redact_list(&mut r.path_params, to);
+    redact_list(&mut r.body.form, to);
     for p in r.body.multipart.iter_mut().filter(|p| !p.is_file && secret_name(&p.key) && literal(&p.value)) {
-        p.value.clear();
+        p.value = to.to_owned();
     }
-    if redact_list(&mut r.params) {
+    if redact_list(&mut r.params, to) {
         urlparts::url_from_params(r);
     }
+}
+
+pub fn secrets_in(list: &[KeyValue]) -> impl Iterator<Item = String> + '_ {
+    list.iter().filter(|kv| hidden(kv)).map(|kv| kv.value.clone())
+}
+
+pub fn auth_secrets(a: &Auth) -> Vec<String> {
+    use base64::Engine;
+    let mut out: Vec<String> = [&a.password, &a.token, &a.value].into_iter().filter(|v| literal(v)).cloned().collect();
+    if literal(&a.password) {
+        out.push(base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", a.username, a.password)));
+    }
+    out
+}
+
+pub fn request_secrets(r: &Request) -> Vec<String> {
+    let mut out = auth_secrets(&r.auth);
+    for list in [&r.headers, &r.path_params, &r.body.form, &r.params] {
+        out.extend(secrets_in(list));
+    }
+    out.extend(r.body.multipart.iter().filter(|p| !p.is_file && secret_name(&p.key) && literal(&p.value)).map(|p| p.value.clone()));
+    out
 }
 
 /// Devolve aos campos vazios os segredos que só existem neste computador.
@@ -150,7 +173,7 @@ fn restore(r: &mut Request, local: &Request) {
         }
     }
     let mut public = local.clone();
-    redact(&mut public);
+    redact(&mut public, "");
     if (&r.url, &r.params) == (&public.url, &public.params) {
         r.url.clone_from(&local.url);
         r.params.clone_from(&local.params);
@@ -210,13 +233,13 @@ pub fn export(ws: &Workspace) -> Snapshot {
             match n {
                 Node::Request(r) => {
                     let mut r = (**r).clone();
-                    redact(&mut r);
+                    redact(&mut r, "");
                     out.insert(file("requests", r.id), value(&r));
                 }
                 Node::Folder(f) => {
                     let mut copy = Folder { items: vec![], variables: f.variables.clone(), auth: f.auth.clone(), scripts: f.scripts.clone(), name: f.name.clone(), description: f.description.clone(), ..*f };
-                    redact_list(&mut copy.variables);
-                    redact_auth(&mut copy.auth);
+                    redact_list(&mut copy.variables, "");
+                    redact_auth(&mut copy.auth, "");
                     let mut v = value(&copy);
                     if let Some(o) = v.as_object_mut() {
                         // Aberta ou fechada é assunto de cada computador.
@@ -233,11 +256,11 @@ pub fn export(ws: &Workspace) -> Snapshot {
     go(&ws.items, &mut out);
     for e in &ws.environments {
         let mut e = e.clone();
-        redact_list(&mut e.variables);
+        redact_list(&mut e.variables, "");
         out.insert(file("environments", e.id), value(&e));
     }
     let mut globals = ws.globals.clone();
-    redact_list(&mut globals);
+    redact_list(&mut globals, "");
     out.insert(GLOBALS.into(), json!({"variables": value(globals)}));
     let environments: Value = ws.environments.iter().map(|e| e.id.to_string()).collect();
     out.insert(ROOT.into(), json!({"items": ids(&ws.items), "environments": environments}));

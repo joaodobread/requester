@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use requester::{storage, trf, ui::App};
+use requester::{storage, trf, ui::Window};
 
 fn main() -> eframe::Result {
     let dir = storage::default_dir();
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        requester::mcp::run(dir);
+        return Ok(());
+    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/requester.png")).expect("assets/requester.png");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -18,7 +22,7 @@ fn main() -> eframe::Result {
         "requester",
         options,
         Box::new(move |_| {
-            let app = App::new(&dir).map_err(|e| trf!("Could not open the data in {}: {e}", "Não foi possível abrir os dados em {}: {e}", dir.display()))?;
+            let app = Window::new(&dir).map_err(|e| trf!("Could not open the data in {}: {e}", "Não foi possível abrir os dados em {}: {e}", dir.display()))?;
             Ok(Box::new(app))
         }),
     )

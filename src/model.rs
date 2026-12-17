@@ -331,6 +331,10 @@ pub struct Settings {
     pub language: Lang,
     /// Scripts de antes e depois do envio.
     pub run_scripts: bool,
+    /// Aceita as chamadas de `requester mcp`.
+    pub mcp: bool,
+    /// A LLM recebe os valores secretos em vez de `[hidden]`.
+    pub mcp_secrets: bool,
 }
 
 impl Default for Settings {
@@ -345,6 +349,8 @@ impl Default for Settings {
             dark: true,
             language: Lang::default(),
             run_scripts: true,
+            mcp: true,
+            mcp_secrets: false,
         }
     }
 }

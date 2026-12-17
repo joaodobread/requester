@@ -5,6 +5,7 @@ pub mod answers;
 pub mod curl;
 pub mod engine;
 pub mod interop;
+pub mod mcp;
 pub mod model;
 pub mod prepare;
 pub mod script;

@@ -2,6 +2,7 @@ use super::Action;
 use super::highlight::{self, Syntax, format_json};
 use super::theme::{mono, palette};
 use super::widgets::{VarEdit, hint, named, icon_button, pal, primary_button};
+use crate::answers::Answer;
 use crate::engine::{Direction, Event, Head, Job, WsCommand, decode};
 use crate::model::{HistoryEntry, Protocol, Request};
 use crate::script::{Level, Log, Outcome, Phase, ResponseData, ScriptJob, Session, Status, Test};
@@ -155,6 +156,40 @@ impl ResponseState {
 
     pub fn wait(&mut self, request: Request, on: Vec<Uuid>, names: String) {
         self.waiting = Some(Waiting { request, on, names });
+    }
+
+    /// O que aconteceu no envio, menos o corpo.
+    pub fn report(&self) -> serde_json::Value {
+        use serde_json::json;
+        let mut out = json!({});
+        if let Some(h) = &self.head {
+            out["status"] = h.status.into();
+            out["reason"] = h.reason.clone().into();
+            out["url"] = h.url.clone().into();
+        }
+        if let Some(e) = self.elapsed {
+            out["time_ms"] = (e.as_millis() as u64).into();
+        }
+        for (k, v) in [("error", &self.error), ("warning", &self.warning), ("script_error", &self.script_error)] {
+            if let Some(v) = v {
+                out[k] = v.clone().into();
+            }
+        }
+        if self.skipped {
+            out["skipped"] = "the pre-request script chose not to send".into();
+        }
+        if !self.tests.is_empty() {
+            out["tests"] = self.tests.iter().map(|t| json!({"name": t.name, "status": format!("{:?}", t.status).to_lowercase(), "error": t.error})).collect();
+        }
+        if !self.logs.is_empty() {
+            out["console"] = self.logs.iter().map(|(_, l)| l.text.clone()).collect();
+        }
+        out
+    }
+
+    /// O que chegou até agora de uma resposta que não termina.
+    pub fn partial(&self) -> Option<Answer> {
+        self.head.as_ref().map(|h| Answer::new(h.status, h.headers.clone(), self.body.clone()))
     }
 
     pub fn error(&self) -> Option<&str> {

@@ -121,6 +121,21 @@ Em vez de um script, escreva `$response(Nome da request, $.campo)` em qualquer c
 - Cada ambiente tem as suas respostas: o token de um não vai para o outro. Elas ficam só na memória, até fechar o app.
 - Se o nome se repete, inclua a pasta: `$response(Admin/Login, $.token)`. Ao renomear a request, mude também onde ela é citada.
 
+## Conectar uma LLM (MCP)
+
+O Requester também é um servidor MCP: uma LLM pode ler, criar, alterar e enviar suas requests. No Claude Code:
+
+```bash
+claude mcp add --scope user requester -- requester mcp
+```
+
+Outros clientes usam o JSON do botão **Copiar JSON**, nas configurações. Funciona com a janela aberta, em que você vê as mudanças na hora, ou fechada.
+
+- **Segredos aparecem como `[hidden]`**: senhas, tokens, cookies e as variáveis, cabeçalhos e campos de resposta com nome de segredo. A LLM ainda pode enviar requests que os usam. Nas configurações dá para mostrar os valores ou desligar o acesso.
+- O que ela envia é de verdade. Deixe o cliente da LLM perguntar antes de `send_request` e `delete_item`, principalmente em produção: uma request com o seu token pode ir para qualquer endereço.
+- Ela não pode escolher arquivos do computador para enviar.
+- Antes de cada exclusão feita por ela, os dados são copiados para `workspace.before-llm-delete.json`, na pasta de dados.
+
 ## Sincronizar computadores
 
 **Sync**, na barra de cima, mantém dois ou mais computadores iguais por um repositório git, sem servidor. Crie um repositório **privado** e vazio, cole o endereço (`voce/requester-data` ou qualquer URL git) e faça o mesmo no outro computador. O app usa o `git` do sistema e o login que ele já tem (`gh auth login` ou chave SSH).
@@ -158,6 +173,7 @@ OAuth 2, gRPC e um runner de coleções. Ao importar, o app avisa o que ficou de
 | `src/vars.rs` | variáveis e geradores |
 | `src/urlparts.rs`, `src/prepare.rs` | da request editável ao que vai para a rede |
 | `src/script/` | scripts: QuickJS em Rust e a API `pm` em `prelude.js` |
+| `src/mcp.rs`, `src/ui/llm.rs` | servidor MCP e as suas ferramentas |
 | `src/sync/` | sincronização: arquivos sem segredos, junção de mudanças e git |
 | `src/i18n.rs` | idiomas; os textos ficam no lugar de uso, com `tr!` e `trf!` |
 | `src/engine.rs` | envio HTTP, SSE e WebSocket |

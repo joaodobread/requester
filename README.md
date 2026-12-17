@@ -45,6 +45,20 @@ cargo run --release      # build and run
 cargo test
 ```
 
+## Connect an LLM (MCP)
+
+Requester is also an MCP server, so an LLM can read, create, change and send your requests. For Claude Code:
+
+```bash
+claude mcp add --scope user requester -- requester mcp
+```
+
+Other clients take the JSON that **Settings → Copy JSON** gives you. It works with the window open, where you see the changes as they happen, or closed.
+
+- **Secrets show up as `[hidden]`**: passwords, tokens, cookies, and variables, headers and response fields whose name looks secret. The LLM can still send requests that use them. You can show the values, or turn the access off, in the settings.
+- What it sends is real. Let your LLM client ask before `send_request` and `delete_item`, above all with production environments: a request that uses your token can go to any address.
+- It cannot choose files from your computer to upload.
+
 ## Sync between computers
 
 **Sync** in the top bar keeps two or more computers equal through a git repository, with no server. Create an empty **private** repository, paste its address (`you/requester-data` or any git URL) and do the same on the other computer. It uses the `git` on your system and the login it already has (`gh auth login` or an SSH key).

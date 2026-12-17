@@ -2,6 +2,7 @@
 
 mod dialogs;
 mod highlight;
+pub mod llm;
 mod request;
 mod response;
 mod sidebar;
@@ -9,6 +10,8 @@ mod sync;
 mod theme;
 mod widgets;
 
+use crate::mcp::lock;
+pub use llm::Carry;
 use crate::curl;
 use crate::engine::Engine;
 use crate::i18n::set_lang;
@@ -24,7 +27,7 @@ use egui::{Align, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, vec2};
 use response::{Progress, ResponseState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -124,6 +127,8 @@ pub struct App {
     /// Sugestão de pasta ao salvar uma aba nova.
     last_folder: Option<Uuid>,
     sync: sync::State,
+    /// Algo mudou aqui sem poder ser gravado.
+    lost_edits: bool,
 }
 
 impl App {
@@ -145,6 +150,7 @@ impl App {
             revealed_tab: None,
             last_folder: None,
             sync: Default::default(),
+            lost_edits: false,
         };
         set_lang(app.ws.settings.language);
         if let Some(notice) = loaded.notice {
@@ -162,12 +168,29 @@ impl App {
         Ok(app)
     }
 
+    /// Quem abriu sem poder gravar assume os dados quando o outro os solta, se nada foi
+    /// editado aqui enquanto isso.
+    fn take_over(&mut self, ctx: &egui::Context, dir: &Path) {
+        if self.storage.writable() || self.lost_edits {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let free = Storage::open(dir).is_ok_and(|s| s.writable());
+        if let (true, Ok(app)) = (free, Self::new(dir))
+            && app.writable()
+        {
+            *self = app;
+            self.toast(tr!("Your data is available again: changes will be saved", "Seus dados estão disponíveis de novo: as mudanças serão salvas"), false);
+        }
+    }
+
     fn toast(&mut self, text: impl Into<String>, error: bool) {
         let until = Instant::now() + Duration::from_secs(if error { 9 } else { 4 });
         self.toasts.push(Toast { text: text.into(), error, until });
     }
 
     fn touch(&mut self) {
+        self.lost_edits |= !self.storage.writable();
         self.dirty_since.get_or_insert_with(Instant::now);
         self.sync.changed();
     }
@@ -1086,12 +1109,34 @@ fn file_name(name: &str) -> String {
     if clean.is_empty() { "export".into() } else { clean }
 }
 
-impl eframe::App for App {
+/// A janela. O app fica atrás de um `Mutex` porque as chamadas da LLM também o usam,
+/// mesmo quando a janela está escondida e nada é desenhado.
+pub struct Window {
+    app: Arc<Mutex<App>>,
+    dir: PathBuf,
+    serving: bool,
+}
+
+impl Window {
+    pub fn new(dir: &Path) -> std::io::Result<Self> {
+        Ok(Self { app: Arc::new(Mutex::new(App::new(dir)?)), dir: dir.to_owned(), serving: false })
+    }
+}
+
+impl eframe::App for Window {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.ui(ctx);
+        let mut app = lock(&self.app);
+        app.take_over(ctx, &self.dir);
+        if !self.serving && app.writable() {
+            self.serving = true;
+            if let Err(e) = crate::mcp::serve(self.app.clone(), ctx.clone(), &self.dir) {
+                app.toast(trf!("LLM access is unavailable: {e}", "O acesso da LLM não está disponível: {e}"), true);
+            }
+        }
+        app.ui(ctx);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.save_now();
+        lock(&self.app).save_now();
     }
 }
