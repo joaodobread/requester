@@ -1,5 +1,7 @@
 //! Transforma uma `Request` editável no que de fato vai para a rede.
 
+use std::collections::BTreeSet;
+use uuid::Uuid;
 use crate::model::*;
 use crate::urlparts;
 use crate::vars::{Problems, Scope, Segment, parse};
@@ -44,27 +46,36 @@ pub fn prepare(ws: &Workspace, request: &Request) -> Result<Prepared, String> {
 }
 
 pub fn prepare_with(scope: &Scope, request: &Request, auth: &Auth) -> Result<Prepared, String> {
-    let mut strict = Problems::default();
-    let mut lenient = Problems::default();
+    build(scope, request, auth, &mut Problems::default(), &mut Problems::default())
+}
 
-    let mut url = build_url(scope, request, &mut strict)?;
+/// Requests cuja resposta esta usa e que precisam ser enviadas antes.
+pub fn needs(scope: &Scope, request: &Request, auth: &Auth) -> BTreeSet<Uuid> {
+    let (mut strict, mut lenient) = Default::default();
+    let _ = build(scope, request, auth, &mut strict, &mut lenient);
+    strict.needs.append(&mut lenient.needs);
+    strict.needs
+}
+
+fn build(scope: &Scope, request: &Request, auth: &Auth, strict: &mut Problems, lenient: &mut Problems) -> Result<Prepared, String> {
+    let mut url = build_url(scope, request, strict)?;
     let mut headers = vec![];
     for h in request.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
-        headers.push((scope.resolve(h.key.trim(), &mut strict), scope.resolve(&h.value, &mut strict).trim().to_owned()));
+        headers.push((scope.resolve(h.key.trim(), strict), scope.resolve(&h.value, strict).trim().to_owned()));
     }
 
     let bearer_or_basic = match auth.kind {
         AuthKind::Inherit | AuthKind::None => None,
         AuthKind::Basic => {
-            let user = scope.resolve(&auth.username, &mut strict);
-            let pass = scope.resolve(&auth.password, &mut strict);
+            let user = scope.resolve(&auth.username, strict);
+            let pass = scope.resolve(&auth.password, strict);
             let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
             Some(format!("Basic {encoded}"))
         }
-        AuthKind::Bearer => Some(format!("Bearer {}", scope.resolve(&auth.token, &mut strict).trim())),
+        AuthKind::Bearer => Some(format!("Bearer {}", scope.resolve(&auth.token, strict).trim())),
         AuthKind::ApiKey => {
-            let key = scope.resolve(auth.key.trim(), &mut strict);
-            let value = scope.resolve(&auth.value, &mut strict);
+            let key = scope.resolve(auth.key.trim(), strict);
+            let value = scope.resolve(&auth.value, strict);
             if key.is_empty() {
                 return Err(tr!("The API key authentication has no key name", "A autenticação por API key está sem o nome da chave").into());
             }
@@ -88,11 +99,11 @@ pub fn prepare_with(scope: &Scope, request: &Request, auth: &Auth) -> Result<Pre
     if request.protocol == Protocol::Http {
         payload = match body.mode {
             BodyMode::None => Payload::Empty,
-            BodyMode::Json | BodyMode::Xml | BodyMode::Text => Payload::Text(scope.resolve(&body.text, &mut lenient)),
+            BodyMode::Json | BodyMode::Xml | BodyMode::Text => Payload::Text(scope.resolve(&body.text, lenient)),
             BodyMode::Form => {
                 let mut form = url::form_urlencoded::Serializer::new(String::new());
                 for kv in body.form.iter().filter(|kv| kv.enabled && !kv.is_blank()) {
-                    form.append_pair(&scope.resolve(&kv.key, &mut lenient), &scope.resolve(&kv.value, &mut lenient));
+                    form.append_pair(&scope.resolve(&kv.key, lenient), &scope.resolve(&kv.value, lenient));
                 }
                 Payload::Text(form.finish())
             }
@@ -102,17 +113,17 @@ pub fn prepare_with(scope: &Scope, request: &Request, auth: &Auth) -> Result<Pre
                     .filter(|p| p.enabled && !p.key.is_empty())
                     .map(|p| Part {
                         enabled: true,
-                        key: scope.resolve(&p.key, &mut lenient),
-                        value: scope.resolve(&p.value, &mut lenient),
+                        key: scope.resolve(&p.key, lenient),
+                        value: scope.resolve(&p.value, lenient),
                         is_file: p.is_file,
-                        content_type: scope.resolve(p.content_type.trim(), &mut lenient),
+                        content_type: scope.resolve(p.content_type.trim(), lenient),
                     })
                     .collect(),
             ),
             BodyMode::GraphQl => {
                 let mut doc = serde_json::Map::new();
-                doc.insert("query".into(), scope.resolve_braces(&body.graphql_query, &mut lenient).into());
-                let variables = scope.resolve(&body.graphql_variables, &mut strict);
+                doc.insert("query".into(), scope.resolve_braces(&body.graphql_query, lenient).into());
+                let variables = scope.resolve(&body.graphql_variables, strict);
                 if !variables.trim().is_empty() && strict.is_empty() {
                     let value: serde_json::Value = serde_json::from_str(&variables)
                         .map_err(|e| trf!("The GraphQL variables are not valid JSON: {e}", "As variáveis do GraphQL não são um JSON válido: {e}"))?;
@@ -124,7 +135,7 @@ pub fn prepare_with(scope: &Scope, request: &Request, auth: &Auth) -> Result<Pre
                 if body.file.is_empty() {
                     return Err(tr!("Choose the file to send as the body", "Escolha o arquivo a enviar no corpo").into());
                 }
-                Payload::File(scope.resolve(&body.file, &mut strict))
+                Payload::File(scope.resolve(&body.file, strict))
             }
         };
         if body.mode == BodyMode::Multipart {

@@ -376,6 +376,8 @@ pub struct Workspace {
     pub drafts: BTreeMap<Uuid, Request>,
     /// Mais recente primeiro.
     pub history: Vec<HistoryEntry>,
+    #[serde(skip)]
+    pub answers: crate::answers::Answers,
 }
 
 impl Default for Workspace {
@@ -388,6 +390,7 @@ impl Default for Workspace {
             globals: vec![],
             settings: Settings::default(),
             sync: None,
+            answers: Default::default(),
             open_tabs: vec![],
             active_tab: None,
             drafts: BTreeMap::new(),

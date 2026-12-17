@@ -289,6 +289,17 @@ fn large_collection_without_leaks() {
     assert!(!repo_text(&remote).contains("SEGREDO"));
 }
 
+#[test]
+fn references_to_responses_are_not_secrets() {
+    let (_d, mut a, mut b, _r) = setup();
+    let mut r = req("x");
+    r.auth = Auth { kind: AuthKind::Bearer, token: "$response(Login, $.token)".into(), ..Default::default() };
+    a.ws.items = vec![node(&r)];
+    a.ok();
+    b.ok();
+    assert_eq!(b.ws.request(r.id).unwrap().auth, r.auth);
+}
+
 /// Usa a internet: `cargo test -- --ignored`.
 #[test]
 #[ignore]

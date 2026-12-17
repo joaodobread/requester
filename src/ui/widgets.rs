@@ -2,6 +2,7 @@
 
 use super::highlight::{self, Syntax};
 use super::theme::{Palette, palette};
+use crate::answers::{self, Answer, CALL};
 use crate::model::KeyValue;
 use crate::vars::{GENERATORS, Scope, Segment, parse};
 use egui::text::{CCursor, CCursorRange};
@@ -138,7 +139,7 @@ impl<'a> VarEdit<'a> {
             let shown = area.show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width(460.0);
-                    egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(210.0).min_scrolled_height(210.0).show(ui, |ui| {
                         let p = pal(ui);
                         for (i, s) in st.items.iter().enumerate() {
                             let mut job = egui::text::LayoutJob::default();
@@ -171,14 +172,18 @@ impl<'a> VarEdit<'a> {
         {
             // Aproveita o `}}` que já estiver depois do cursor.
             let tail = &text[st.end..];
-            let end = if item.insert.ends_with("}}") && tail.starts_with("}}") { st.end + 2 } else { st.end };
+            let repeated = [")}}", "}}", ")"].iter().find(|t| item.insert.ends_with(**t) && tail.starts_with(**t));
+            let end = st.end + repeated.map_or(0, |t| t.len());
             text.replace_range(st.start..end, &item.insert);
             let cursor = CCursor::new(text[..st.start].chars().count() + item.insert.chars().count());
             let mut state = out.state;
             state.cursor.set_char_range(Some(CCursorRange::one(cursor)));
             state.store(ui.ctx(), id);
             ui.memory_mut(|m| m.request_focus(id));
-            st = Suggest { dismissed: Some(text.clone()), ..Default::default() };
+            // `$response(` continua: depois do nome vem o campo.
+            let finished = item.insert.ends_with("}}") || item.insert.ends_with(')') || !item.insert.contains(CALL);
+            st = Suggest { dismissed: finished.then(|| text.clone()), ..Default::default() };
+            ui.ctx().request_repaint();
             response.mark_changed();
         }
         ui.data_mut(|d| d.insert_temp(sid, st));
@@ -205,7 +210,12 @@ fn describe(ui: &mut Ui, inner: &str, scope: &Scope) {
     let p = pal(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new(inner).monospace().color(if scope.is_known(inner) { p.known } else { p.red }));
-        if let Some(call) = inner.strip_prefix('$') {
+        if answers::arguments(inner).is_some() {
+            match scope.response(inner, &mut Default::default()) {
+                Ok(v) => ui.label(RichText::new(v.chars().take(80).collect::<String>()).monospace()),
+                Err(e) => ui.label(RichText::new(e).color(p.muted)),
+            };
+        } else if let Some(call) = inner.strip_prefix('$') {
             let name = call.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
             let help = GENERATORS.iter().find(|g| g.name == name).map_or(tr!("unknown generator", "gerador desconhecido"), |g| g.help());
             ui.label(RichText::new(help).color(p.muted));
@@ -230,6 +240,9 @@ fn suggestions(text: &str, cursor: usize, scope: &Scope, syntax: Syntax) -> Opti
     let line = &before[line_start..];
     if syntax == Syntax::Js {
         return script_suggestions(line).map(|(i, items)| (line_start + i, items));
+    }
+    if let Some((i, items)) = (syntax != Syntax::GraphQl || line.contains("{{")).then(|| response_suggestions(line, scope)).flatten() {
+        return (!items.is_empty()).then_some((line_start + i, items));
     }
     let braces = line.rfind("{{").filter(|i| !line[*i..].contains("}}"));
     let (start, typed) = match braces {
@@ -266,6 +279,11 @@ fn suggestions(text: &str, cursor: usize, scope: &Scope, syntax: Syntax) -> Opti
             items.push((!lower.starts_with(gen_needle), s));
         }
     }
+    if answers::NAME.contains(gen_needle) {
+        let insert = format!("{}{CALL}", if braces.is_some() { "{{" } else { "" });
+        let s = Suggestion { insert, label: tr!("$response(request, $.field)", "$response(request, $.campo)").into(), detail: tr!("From another request's response", "Da resposta de outra request").into() };
+        items.push((!answers::NAME.starts_with(gen_needle), s));
+    }
     items.sort_by_key(|(inner_match, _)| *inner_match);
     // Nada a sugerir quando já está escrito por completo.
     if let [(_, only)] = items.as_slice()
@@ -274,6 +292,44 @@ fn suggestions(text: &str, cursor: usize, scope: &Scope, syntax: Syntax) -> Opti
         return None;
     }
     (!items.is_empty()).then(|| (start, items.into_iter().map(|(_, s)| s).collect()))
+}
+
+/// Dentro de `$response(`: primeiro as requests, depois o que a última resposta tem.
+fn response_suggestions(line: &str, scope: &Scope) -> Option<(usize, Vec<Suggestion>)> {
+    let at = line.rfind(CALL)?;
+    let (args, end) = answers::scan(&line[at + CALL.len()..]);
+    let before = line[..at].trim_end();
+    let braces = before.ends_with("{{");
+    if end.is_some() || args.len() > 2 || !(braces || scope.bare) {
+        return None;
+    }
+    let (start, open, close) = if braces { (before.len() - 2, "{{", ")}}") } else { (at, "", ")") };
+    let needle = answers::unquote(args[args.len() - 1]).trim_start_matches(['"', '\'']).to_lowercase();
+    if args.len() == 1 {
+        let names = scope.references().into_iter().filter(|n| n.to_lowercase().contains(&needle)).take(60);
+        let items = names.map(|n| {
+            let status = scope.find_request(n).ok().and_then(|id| scope.answer(id)).map(|a| a.status.to_string()).unwrap_or_default();
+            Suggestion { insert: format!("{open}{CALL}{}, ", answers::quoted(n)), label: n.to_owned(), detail: status }
+        });
+        return Some((start, items.collect()));
+    }
+    let answer = scope.find_request(answers::unquote(args[0])).ok().and_then(|id| scope.answer(id));
+    let mut fields = answer.map(Answer::paths).unwrap_or_default();
+    let mut items = vec![];
+    if fields.is_empty() && needle.is_empty() {
+        let detail = tr!("A JSON field. Send that request once to see them here", "Um campo do JSON. Envie essa request uma vez para vê-los aqui");
+        items.push(Suggestion { insert: format!("{open}{CALL}{}, $.", args[0]), label: "$.".into(), detail: detail.into() });
+    }
+    fields.push(("status".into(), answer.map(|a| a.status.to_string()).unwrap_or_default()));
+    for (k, v) in answer.map(|a| a.headers.as_slice()).unwrap_or_default() {
+        fields.push((format!("header.{k}"), v.clone()));
+    }
+    items.extend(fields.into_iter().filter(|(f, _)| f.to_lowercase().contains(&needle)).map(|(f, v)| Suggestion {
+        insert: format!("{open}{CALL}{}, {f}{close}", args[0]),
+        label: f,
+        detail: v,
+    }));
+    Some((start, items))
 }
 
 /// `(texto inserido, inglês, português)`
@@ -338,6 +394,27 @@ pub fn named(r: &Response, label: &str) {
 pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
     let r = ui.add(egui::Button::new(icon).frame(false).min_size(vec2(26.0, 26.0))).on_hover_text(tip);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    r
+}
+
+/// Mostra ou oculta um segredo. O olho riscado diz que o texto está oculto.
+pub fn eye_button(ui: &mut Ui, visible: bool) -> Response {
+    let tip = if visible { tr!("Hide", "Ocultar") } else { tr!("Show", "Mostrar") };
+    let r = ui.add(egui::Button::new("").frame(false).min_size(vec2(26.0, 26.0))).on_hover_text(tip);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    let color = if r.hovered() { pal(ui).text } else { pal(ui).muted };
+    let stroke = egui::Stroke::new(1.5, color);
+    let c = r.rect.center();
+    let lid = |side: f32| (-8..=8).map(move |x| x as f32).map(move |x| c + vec2(x, side * 5.0 * (1.0 - (x / 8.0).powi(2))));
+    let outline = lid(-1.0).chain(lid(1.0).rev().skip(1).take(15)).collect();
+    ui.painter().add(egui::Shape::closed_line(outline, stroke));
+    ui.painter().circle_filled(c, 2.4, color);
+    if !visible {
+        let reach = vec2(7.0, -7.0);
+        // A faixa da cor do fundo separa o risco do desenho.
+        ui.painter().line_segment([c - reach, c + reach], egui::Stroke::new(5.0, pal(ui).bg));
+        ui.painter().line_segment([c - reach, c + reach], stroke);
+    }
     r
 }
 

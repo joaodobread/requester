@@ -1,11 +1,13 @@
 //! Interpolação de `{{variavel}}` e geradores dinâmicos (`{{$uuid}}`, `$futureDate(7d)`).
 
-use crate::model::{KeyValue, Workspace};
+use crate::answers::{self, Answer, Answers};
+use crate::model::{KeyValue, Node, Workspace};
 use chrono::{DateTime, Duration, Local, Months, SecondsFormat, Utc};
 use rand::Rng;
 use rand::seq::IndexedRandom;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::time::Instant;
 use uuid::Uuid;
 
 pub struct Generator {
@@ -121,6 +123,11 @@ fn bare_generator(text: &str, at: usize) -> Option<(usize, &str)> {
         return None;
     }
     let mut end = at + 1 + bytes[at + 1..].iter().take_while(|b| word(**b)).count();
+    if &text[at + 1..end] == answers::NAME {
+        let args = text[end..].strip_prefix('(')?;
+        let close = end + 2 + answers::scan(args).1?;
+        return (!text[at..close].contains('\n')).then(|| (close, &text[at..close]));
+    }
     GENERATORS.iter().find(|g| g.bare && g.name == &text[at + 1..end])?;
     if bytes.get(end) == Some(&b'(')
         && let Some(close) = text[end..].find(')')
@@ -135,6 +142,13 @@ fn bare_generator(text: &str, at: usize) -> Option<(usize, &str)> {
 pub struct Scope {
     pub vars: HashMap<String, (String, String)>,
     pub bare: bool,
+    /// Requests que `$response` pode citar: id, caminho com as pastas e tamanho do nome no fim.
+    pub requests: Vec<(Uuid, String, usize)>,
+    pub answers: Answers,
+    pub environment: Option<Uuid>,
+    pub request: Option<Uuid>,
+    /// Início do envio: respostas velhas demais em relação a ele não servem.
+    pub sending: Option<Instant>,
 }
 
 /// O que sobrou sem valor e o que falhou ao gerar.
@@ -142,6 +156,8 @@ pub struct Scope {
 pub struct Problems {
     pub missing: BTreeSet<String>,
     pub errors: BTreeSet<String>,
+    /// Requests que precisam ser enviadas antes, por causa de `$response`.
+    pub needs: BTreeSet<Uuid>,
 }
 
 impl Problems {
@@ -171,8 +187,77 @@ impl Scope {
         }
         if let Some(env) = ws.active_environment() {
             scope.add(&env.name, &env.variables);
+            scope.environment = Some(env.id);
         }
+        fn list(items: &[Node], path: &str, out: &mut Vec<(Uuid, String, usize)>) {
+            for n in items {
+                let full = format!("{path}{}", n.name());
+                match n {
+                    Node::Request(r) => out.push((r.id, full, r.name.len())),
+                    Node::Folder(f) => list(&f.items, &format!("{full}/"), out),
+                }
+            }
+        }
+        list(&ws.items, "", &mut scope.requests);
+        scope.answers = ws.answers.clone();
+        scope.request = id;
         scope
+    }
+
+    /// Como citar cada request: o nome, ou o caminho se ele se repete.
+    pub fn references(&self) -> Vec<&str> {
+        let name = |(_, path, n): &(Uuid, String, usize)| path[path.len() - n..].to_owned();
+        let mut count: HashMap<String, usize> = HashMap::new();
+        for r in &self.requests {
+            *count.entry(name(r)).or_default() += 1;
+        }
+        self.requests.iter().map(|r| if count[&name(r)] == 1 { &r.1[r.1.len() - r.2..] } else { r.1.as_str() }).collect()
+    }
+
+    pub fn find_request(&self, name: &str) -> Result<Uuid, String> {
+        let matching = |test: &dyn Fn(&str, &str) -> bool| -> Vec<&(Uuid, String, usize)> {
+            self.requests.iter().filter(|(_, path, n)| test(path, &path[path.len() - n..])).collect()
+        };
+        let mut found = matching(&|path, _| path == name);
+        if found.is_empty() {
+            found = matching(&|_, leaf| leaf == name);
+        }
+        if found.is_empty() {
+            let end = format!("/{name}");
+            found = matching(&|path, _| path.ends_with(&end));
+        }
+        match found[..] {
+            [(id, ..)] => Ok(*id),
+            [] => Err(trf!("there is no saved request called “{name}”", "não há request salva chamada “{name}”")),
+            [(_, a, _), (_, b, _), ..] => Err(trf!("more than one request is called “{name}”; write the folder too, as in “{a}” or “{b}”", "mais de uma request se chama “{name}”; escreva também a pasta, como em “{a}” ou “{b}”")),
+        }
+    }
+
+    pub fn answer(&self, id: Uuid) -> Option<&Answer> {
+        self.answers.get(&(id, self.environment)).map(|a| a.as_ref())
+    }
+
+    /// Valor de `$response(…)`. Sem uma resposta que sirva, diz em `needs` o que enviar antes.
+    pub fn response(&self, inner: &str, needs: &mut BTreeSet<Uuid>) -> Result<String, String> {
+        let r = answers::reference(answers::arguments(inner).unwrap_or_default())?;
+        let id = self.find_request(&r.request)?;
+        let answer = self.answer(id);
+        // Citar a si mesma é usar a resposta anterior, como o cursor da próxima página.
+        let usable = answer.filter(|a| {
+            let Some(start) = self.sending.filter(|_| self.request != Some(id)) else { return true };
+            let age = start.saturating_duration_since(a.at);
+            let failed_before = a.status >= 400 && a.at < start;
+            !failed_before && r.max_age.is_none_or(|max| age <= max && (a.at >= start || !max.is_zero()))
+        });
+        match usable {
+            Some(a) => a.get(&r.source).map_err(|e| format!("“{}”: {e}", r.request)),
+            None => {
+                if self.request != Some(id) {
+                    needs.insert(id);
+                }
+                Err(trf!("“{}” has no response yet", "“{}” ainda não tem resposta", r.request))
+            }
+        }
     }
 
     pub fn add(&mut self, origin: &str, vars: &[KeyValue]) {
@@ -196,6 +281,9 @@ impl Scope {
         match inner.strip_prefix('$') {
             Some(call) => {
                 let (name, _) = split_call(call);
+                if name == answers::NAME {
+                    return answers::arguments(inner).and_then(|a| answers::reference(a).ok()).is_some_and(|r| self.find_request(&r.request).is_ok());
+                }
                 GENERATORS.iter().any(|g| g.name == name)
             }
             None => self.vars.contains_key(inner),
@@ -236,6 +324,9 @@ impl Scope {
     fn eval(&self, inner: &str, stack: &mut Vec<String>, problems: &mut Problems) -> Option<String> {
         if let Some(call) = inner.strip_prefix('$') {
             let (name, args) = split_call(call);
+            if name == answers::NAME {
+                return self.response(inner, &mut problems.needs).map_err(|e| problems.errors.insert(format!("$response: {e}"))).ok();
+            }
             return match generate(name, &args) {
                 Some(Ok(v)) => Some(v),
                 Some(Err(e)) => {
@@ -304,6 +395,13 @@ fn parse_span(s: &str) -> Option<Span> {
         "y" => Span::Months(u32::try_from(n).ok()?.checked_mul(12)?),
         _ => return None,
     })
+}
+
+pub fn duration(s: &str) -> Option<std::time::Duration> {
+    match parse_span(s)? {
+        Span::Fixed(d) => d.to_std().ok(),
+        Span::Months(n) => std::time::Duration::from_secs(60 * 60 * 24 * 30).checked_mul(n),
+    }
 }
 
 fn format_date(at: DateTime<Local>, format: &str) -> Result<String, String> {
@@ -555,5 +653,44 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(run(&Scope::for_node(&ws, Some(id)), "{{a}} {{b}} {{c}}").0, "env folder global");
+    }
+
+    #[test]
+    fn response_is_reused_only_when_it_fits() {
+        use crate::model::*;
+        use std::sync::Arc;
+        use std::time::Duration as Wait;
+        let node = |name: &str| Node::Request(Box::new(Request { name: name.into(), ..Default::default() }));
+        let (dev, prod) = (Environment::default(), Environment::default());
+        let items = vec![node("Login"), Node::Folder(Folder { name: "A".into(), items: vec![node("Me"), node("List")], ..Default::default() }), node("Me")];
+        let (login, me) = (items[0].id(), items[2].id());
+        let mut ws = Workspace { items, active_env: Some(dev.id), environments: vec![dev.clone(), prod.clone()], ..Default::default() };
+        // Dez segundos depois da resposta, a pessoa envia outra request.
+        let mut check = |text: &str, status: u16, env: Uuid, from: Uuid| {
+            let answer = Answer::new(status, vec![], r#"{"t":"{{x}}"}"#.into());
+            let start = answer.at + Wait::from_secs(10);
+            ws.answers = Answers::from([((login, Some(dev.id)), Arc::new(answer))]);
+            ws.active_env = Some(env);
+            let scope = Scope { sending: Some(start), bare: true, ..Scope::for_node(&ws, Some(from)) };
+            let (out, p) = run(&scope, text);
+            (out, p.needs.into_iter().collect::<Vec<_>>(), p.errors.len())
+        };
+        let ok = |v: &str| (v.to_owned(), vec![], 0);
+        // O valor entra como veio: o que o servidor mandou não é expandido.
+        assert_eq!(check("a $response(Login, $.t) b", 200, dev.id, me), ok("a {{x}} b"));
+        assert_eq!(check("{{$response(Login, $.t, 1min)}}", 200, dev.id, me), ok("{{x}}"));
+        for (text, status, env) in [("$response(Login, $.t)", 401, dev.id), ("$response(Login, $.t)", 200, prod.id), ("$response(Login, $.t, 5s)", 200, dev.id), ("$response(Login, $.t, 0)", 200, dev.id)] {
+            assert_eq!(check(text, status, env, me).1, [login], "{text} {status}");
+        }
+        // A si mesma, só a resposta anterior: nunca pede um envio.
+        assert_eq!(check("$response(Login, $.t, 0)", 200, dev.id, login), ok("{{x}}"));
+        assert_eq!(check("$response(Login, $.t)", 200, prod.id, login).1.len(), 0);
+        // Nome que não existe ou que se repete é erro, não um envio.
+        for text in ["$response(Nope, $.t)", "$response(Me, $.t)", "$response(Login, t)"] {
+            let (_, needs, errors) = check(text, 200, dev.id, me);
+            assert_eq!((needs.len(), errors), (0, 1), "{text}");
+        }
+        assert_eq!(check("$response(A/Me, $.t)", 200, dev.id, login).1.len(), 1);
+        assert_eq!(Scope::for_node(&ws, None).references(), ["Login", "A/Me", "List", "Me"]);
     }
 }

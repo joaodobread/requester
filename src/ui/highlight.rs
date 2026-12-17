@@ -211,6 +211,9 @@ pub struct Key<'a> {
 impl std::hash::Hash for Key<'_> {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         (self.text, self.syntax, self.dark, self.size.to_bits(), self.scope.bare, self.scope.names()).hash(h);
+        if self.text.contains(crate::answers::CALL) {
+            self.scope.references().hash(h);
+        }
     }
 }
 

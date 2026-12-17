@@ -14,7 +14,8 @@ use crate::engine::Engine;
 use crate::i18n::set_lang;
 use crate::interop::{self, Bundle, postman};
 use crate::model::*;
-use crate::prepare::{Payload, Prepared, prepare, prepare_with};
+use crate::answers::Answer;
+use crate::prepare::{Payload, Prepared, needs, prepare, prepare_with};
 use crate::script::{self, Input, Outcome, Phase, ScriptJob, Session};
 use crate::storage::{Storage, write_private};
 use crate::vars::Scope;
@@ -230,11 +231,15 @@ impl App {
                         self.ws.history.truncate(HISTORY_LIMIT);
                         self.touch();
                     }
+                    if let Some((env, answer)) = self.responses.get(&id).and_then(|s| Some((s.session.environment(), s.response_data()?.1))) {
+                        self.ws.answers.insert((id, env), Arc::new(Answer::new(answer.code, answer.headers, answer.body)));
+                    }
                     self.start_post_script(ctx, id);
                 }
                 Progress::Scripted(phase, outcome) => self.script_done(ctx, id, phase, outcome),
             }
         }
+        self.resume_waiting(ctx);
         while let Ok(event) = self.files.1.try_recv() {
             let event = match event {
                 FileEvent::Import(text) => FileEvent::Downloaded(text.and_then(|t| interop::import(&t))),
@@ -926,8 +931,13 @@ impl App {
     /// Resolve as variáveis e manda para a rede. `request` pode ter sido alterada por um script.
     fn launch(&mut self, ctx: &egui::Context, id: Uuid, request: Request) {
         let Some(state) = self.responses.get_mut(&id) else { return };
-        let scope = state.session.scope(&self.ws, id);
+        let mut scope = state.session.scope(&self.ws, id);
+        scope.sending = Some(state.asked);
         let auth = self.ws.effective_auth(&request);
+        let needs: Vec<Uuid> = needs(&scope, &request, &auth).into_iter().collect();
+        if !needs.is_empty() {
+            return self.send_first(ctx, id, request, needs);
+        }
         match prepare_with(&scope, &request, &auth) {
             Ok(prepared) => {
                 let curl = curl::generate(&prepared);
@@ -938,6 +948,57 @@ impl App {
                 state.launch(job, curl, warning, sent);
             }
             Err(e) => state.fail(e),
+        }
+    }
+
+    /// Envia as requests de que esta precisa; `resume_waiting` continua quando responderem.
+    fn send_first(&mut self, ctx: &egui::Context, id: Uuid, request: Request, needs: Vec<Uuid>) {
+        let name = |id: &Uuid| format!("“{}”", self.ws.request(*id).map_or("?", |r| &r.name));
+        let names = needs.iter().map(name).collect::<Vec<_>>().join(", ");
+        let mut chain = needs.clone();
+        let mut at = 0;
+        while let Some(next) = chain.get(at).copied() {
+            let on = self.responses.get(&next).and_then(|s| s.waiting.as_ref()).map(|w| w.on.clone()).unwrap_or_default();
+            chain.extend(on.into_iter().filter(|n| !chain.contains(n)).collect::<Vec<_>>());
+            at += 1;
+        }
+        let circular = chain.contains(&id);
+        let socket = needs.iter().any(|n| self.ws.request(*n).is_some_and(|r| r.protocol == Protocol::WebSocket));
+        let Some(state) = self.responses.get_mut(&id) else { return };
+        if circular {
+            return state.fail(trf!("This request and {names} use each other's response, so neither can go first.", "Esta request e {names} usam a resposta uma da outra, então nenhuma pode ir antes."));
+        }
+        if socket {
+            return state.fail(trf!("{names}: a WebSocket has no response to use.", "{names}: um WebSocket não tem resposta para usar."));
+        }
+        state.wait(request, needs.clone(), names);
+        for need in needs {
+            if !self.responses.get(&need).is_some_and(ResponseState::busy) {
+                self.send(ctx, need);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn resume_waiting(&mut self, ctx: &egui::Context) {
+        let busy = |id: &Uuid| self.responses.get(id).is_some_and(ResponseState::busy);
+        let ready: Vec<Uuid> = self.responses.iter().filter(|(_, s)| s.waiting.as_ref().is_some_and(|w| !w.on.iter().any(busy))).map(|(id, _)| *id).collect();
+        for id in ready {
+            let Some(state) = self.responses.get_mut(&id) else { continue };
+            let Some(waiting) = state.waiting.take() else { continue };
+            let (asked, env) = (state.asked, state.session.environment());
+            let failed = waiting.on.iter().find(|n| !self.ws.answers.get(&(**n, env)).is_some_and(|a| a.at >= asked));
+            if let Some(n) = failed {
+                let name = self.ws.request(*n).map_or("?", |r| &r.name);
+                let why = self.responses.get(n).and_then(|s| s.error()).unwrap_or_default();
+                let text = trf!("This request uses the response of “{name}”, which could not be sent\n{why}", "Esta request usa a resposta de “{name}”, que não pôde ser enviada\n{why}");
+                if let Some(s) = self.responses.get_mut(&id) {
+                    s.fail(text);
+                }
+            } else {
+                self.launch(ctx, id, waiting.request);
+            }
+            ctx.request_repaint();
         }
     }
 

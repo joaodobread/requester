@@ -7,6 +7,7 @@ use crate::model::{HistoryEntry, Protocol, Request};
 use crate::script::{Level, Log, Outcome, Phase, ResponseData, ScriptJob, Session, Status, Test};
 use crate::vars::{Problems, Scope};
 use egui::{Id, RichText, ScrollArea, TextEdit, Ui, vec2};
+use uuid::Uuid;
 use std::ops::Range;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
@@ -62,8 +63,18 @@ struct Search {
     scroll: bool,
 }
 
+/// À espera das respostas de outras requests, citadas com `$response`.
+pub struct Waiting {
+    pub request: Request,
+    pub on: Vec<Uuid>,
+    names: String,
+}
+
 pub struct ResponseState {
     job: Option<Job>,
+    pub waiting: Option<Waiting>,
+    /// Quando a pessoa mandou enviar.
+    pub asked: Instant,
     script: Option<(Phase, ScriptJob)>,
     pub session: Session,
     /// Como saiu, para o script de depois.
@@ -104,6 +115,8 @@ impl ResponseState {
     pub fn new(request: Request, session: Session) -> Self {
         Self {
             job: None,
+            waiting: None,
+            asked: Instant::now(),
             script: None,
             session,
             sent: serde_json::Value::Null,
@@ -140,6 +153,14 @@ impl ResponseState {
         self.recorded = false;
     }
 
+    pub fn wait(&mut self, request: Request, on: Vec<Uuid>, names: String) {
+        self.waiting = Some(Waiting { request, on, names });
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     pub fn fail(&mut self, error: String) {
         self.error = Some(error);
     }
@@ -169,7 +190,7 @@ impl ResponseState {
     }
 
     pub fn busy(&self) -> bool {
-        self.job.is_some() || self.script.is_some()
+        self.job.is_some() || self.script.is_some() || self.waiting.is_some()
     }
 
     pub fn request(&self) -> &Request {
@@ -253,6 +274,10 @@ impl ResponseState {
     }
 
     pub fn cancel(&mut self) {
+        if self.waiting.take().is_some() {
+            self.error = Some(tr!("Cancelled by you", "Cancelada por você").into());
+            return;
+        }
         if let Some((phase, _)) = self.script.take() {
             let text = tr!("Script cancelled by you", "Script cancelado por você").to_owned();
             match phase {
@@ -352,6 +377,11 @@ impl ResponseState {
             let text = tr!("The pre-request script chose not to send this request.", "O script de antes do envio decidiu não enviar esta request.");
             ui.label(RichText::new(text).color(pal(ui).muted));
             self.show_console(ui);
+            return false;
+        }
+        if let Some(w) = &self.waiting {
+            let text = trf!("Sending {} first, to use the response…", "Enviando {} antes, para usar a resposta…", w.names);
+            ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(pal(ui).muted)));
             return false;
         }
         let Some(head) = &self.head else {

@@ -375,11 +375,12 @@ fn generators(ui: &mut Ui, actions: &mut Vec<Action>, close: &mut bool) {
         tr!("They work in the URL, params, headers, auth and body. Each use generates a new value.", "Funcionam na URL, nos parâmetros, cabeçalhos, autenticação e corpo. Cada uso gera um valor novo."),
         tr!("Offsets: 30s, 15min, 12h, 7d, 2w, 3M (months), 1y. Formats: %d/%m/%Y, %H:%M, %Y-%m-%dT%H:%M:%S…", "Prazos: 30s, 15min, 12h, 7d, 2w, 3M (meses), 1y. Formatos: %d/%m/%Y, %H:%M, %Y-%m-%dT%H:%M:%S…"),
         tr!("Examples: {{$futureDate(7d)}}   {{$futureDate(1M, %d/%m/%Y)}}   {{$randomInt(1, 6)}}", "Exemplos: {{$futureDate(7d)}}   {{$futureDate(1M, %d/%m/%Y)}}   {{$randomInt(1, 6)}}"),
+        tr!("From another request: {{$response(Login, $.token)}} uses its last response, and sends it first if there is none.", "De outra request: {{$response(Login, $.token)}} usa a última resposta dela, e a envia antes se não houver."),
     ] {
         ui.label(RichText::new(line).color(p.muted));
     }
     ui.add_space(6.0);
-    let height = (window.y - 260.0).max(120.0);
+    let height = (window.y - 280.0).max(120.0);
     ScrollArea::vertical().max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
         egui::Grid::new("geradores").num_columns(3).striped(true).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
             for g in GENERATORS {

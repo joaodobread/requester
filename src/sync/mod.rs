@@ -74,7 +74,7 @@ pub fn secret_name(name: &str) -> bool {
 
 /// Uma referência como `{{token}}` não revela nada.
 fn literal(value: &str) -> bool {
-    !value.trim().is_empty() && !value.contains("{{")
+    !value.trim().is_empty() && !value.contains("{{") && !value.contains(crate::answers::CALL)
 }
 
 pub fn is_secret(kv: &KeyValue) -> bool {

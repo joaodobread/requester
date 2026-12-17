@@ -1,6 +1,7 @@
 use super::highlight::{Syntax, check_json, format_json};
-use super::widgets::{VarEdit, icon_button, kv_table, notes, pal, primary_button};
+use super::widgets::{VarEdit, eye_button, icon_button, kv_table, notes, pal, primary_button};
 use super::{Action, PickTarget};
+use crate::answers::CALL;
 use crate::curl;
 use crate::model::*;
 use crate::urlparts;
@@ -341,14 +342,16 @@ fn secret(ui: &mut Ui, id: Id, text: &mut String, scope: &Scope, label: &str) ->
     let mut changed = false;
     ui.horizontal(|ui| {
         let width = ui.available_width() - 50.0;
-        // Uma referência a variável não é segredo: melhor poder lê-la.
-        if visible || text.is_empty() || text.contains("{{") {
+        // Uma referência a variável não é segredo: melhor poder lê-la, e já durante a digitação.
+        let typing = !text.is_empty() && (CALL.starts_with(text.as_str()) || text == "{");
+        let reference = typing || text.contains("{{") || text.contains(CALL);
+        if visible || text.is_empty() || reference {
             changed = VarEdit::line(text, scope, id.with("campo"), "").label(label).width(width).show(ui).changed();
         } else {
             let field = TextEdit::singleline(text).id(id.with("campo")).password(true).desired_width(width).margin(vec2(8.0, 6.0));
             changed = ui.add(field).changed();
         }
-        if icon_button(ui, "👁", if visible { tr!("Hide", "Ocultar") } else { tr!("Show", "Mostrar") }).clicked() {
+        if !reference && eye_button(ui, visible).clicked() {
             visible = !visible;
             ui.data_mut(|d| d.insert_temp(id, visible));
         }

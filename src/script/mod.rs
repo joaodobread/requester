@@ -85,6 +85,10 @@ impl Session {
         }
     }
 
+    pub fn environment(&self) -> Option<Uuid> {
+        self.environment
+    }
+
     /// O escopo normal da request mais o que os scripts definiram.
     pub fn scope(&self, ws: &Workspace, request: Uuid) -> Scope {
         let mut scope = Scope::for_node(ws, Some(request));

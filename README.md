@@ -14,6 +14,7 @@ A native desktop API client, written in Rust with [egui](https://github.com/emil
 - **Folders and subfolders** with their own variables, auth and scripts, inherited by everything inside.
 - **Variables** (`{{name}}`) from environments, folders and globals, and **named parameters** (`/users/:id`).
 - **Value generators**: `{{$uuid}}`, `{{$presentDate}}`, `{{$futureDate(7d)}}`, `{{$randomInt(1, 6)}}` and more.
+- **Values from other responses**, without a script: `$response(Login, $.token)` uses the last response of the request called Login, and sends it first if there is none. Also `$response(Login, header.Location)`, `status`, and a maximum age: `$response(Login, $.token, 15min)`.
 - **Scripts** in JavaScript before sending and after the response, with Postman's `pm` API: set variables, call other requests, sign and test.
 - **Drafts**: edits only change the saved request on Ctrl+S.
 - **Imports** Postman v2.x, Insomnia v4/v5, OpenAPI 3.x, Swagger 2.0 (file or URL) and cURL. **Exports** to Postman and cURL.

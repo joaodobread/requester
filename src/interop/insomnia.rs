@@ -1,6 +1,7 @@
 //! Insomnia: exportação v4 (JSON, lista plana) e v5 (YAML, aninhada).
 
 use super::{Imported, text};
+use crate::answers::{self, CALL};
 use crate::model::*;
 use crate::urlparts;
 use serde_json::Value;
@@ -10,6 +11,66 @@ type Lost = BTreeSet<String>;
 
 fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// `{% response 'body', 'req_1', 'b64::…::46b', 'never', 60 %}` → `{{$response(req_1, $.x)}}`.
+/// O id vira o nome da request em `name_responses`.
+fn response(tag: &str) -> Option<String> {
+    use base64::Engine;
+    let args: Vec<&str> = tag.strip_prefix("response")?.split(',').map(|a| a.trim().trim_matches(['\'', '"'])).collect();
+    let id = args.get(1).filter(|id| !id.is_empty())?;
+    let filter = args.get(2).copied().unwrap_or_default();
+    let filter = match filter.strip_prefix("b64::").and_then(|f| f.strip_suffix("::46b")) {
+        Some(f) => String::from_utf8(base64::engine::general_purpose::STANDARD.decode(f).ok()?).ok()?,
+        None => filter.to_owned(),
+    };
+    let source = match args[0] {
+        "body" => filter,
+        "raw" => "$".into(),
+        "header" => format!("header.{filter}"),
+        _ => return None,
+    };
+    let age = match args.get(3).copied().unwrap_or_default() {
+        "always" => ", 0".to_owned(),
+        "when-expired" => format!(", {}s", args.get(4)?),
+        _ => String::new(),
+    };
+    let call = format!("{id}, {source}{age}");
+    answers::reference(&call).ok().map(|_| format!("{{{{{CALL}{call})}}}}"))
+}
+
+fn name_responses(items: &mut Vec<Node>, file: &Value) {
+    fn names(v: &Value, out: &mut Vec<(String, String)>) {
+        if let (Some(id), Some(name)) = (v["_id"].as_str().or(v["meta"]["id"].as_str()), v["name"].as_str()) {
+            out.push((format!("{CALL}{id}, "), format!("{CALL}{}, ", answers::quoted(name))));
+        }
+        match v {
+            Value::Object(o) => o.values().for_each(|v| names(v, out)),
+            Value::Array(a) => a.iter().for_each(|v| names(v, out)),
+            _ => {}
+        }
+    }
+    fn rename(v: &mut Value, names: &[(String, String)]) {
+        match v {
+            Value::String(s) if s.contains(CALL) => {
+                for (id, name) in names {
+                    if s.contains(id) {
+                        *s = s.replace(id, name);
+                    }
+                }
+            }
+            Value::Object(o) => o.values_mut().for_each(|v| rename(v, names)),
+            Value::Array(a) => a.iter_mut().for_each(|v| rename(v, names)),
+            _ => {}
+        }
+    }
+    let mut list = vec![];
+    names(file, &mut list);
+    let Ok(mut v) = serde_json::to_value(&*items) else { return };
+    rename(&mut v, &list);
+    if let Ok(renamed) = serde_json::from_value(v) {
+        *items = renamed;
+    }
 }
 
 /// `{{ _.a.b }}` → `{{a.b}}`; tags `{% %}` conhecidas viram geradores.
@@ -41,6 +102,7 @@ fn template(s: &str, lost: &mut Lost) -> String {
                 "now" | "timestamp" if inner.contains("millis") => out.push_str("{{$timestampMs}}"),
                 "now" | "timestamp" if inner.contains("unix") => out.push_str("{{$timestamp}}"),
                 "now" | "timestamp" => out.push_str("{{$isoTimestamp}}"),
+                "response" if response(inner).is_some() => out.extend(response(inner)),
                 tag => {
                     lost.insert(format!("tag {{% {tag} %}}"));
                     out.push_str(raw);
@@ -226,6 +288,7 @@ pub fn import_v4(v: &Value) -> Result<Imported, String> {
         return Err(tr!("The Insomnia file has no workspace", "O arquivo do Insomnia não contém nenhum workspace").into());
     }
     out.warnings = warnings(lost);
+    name_responses(&mut out.items, v);
     Ok(out)
 }
 
@@ -282,7 +345,9 @@ pub fn import_v5(v: &Value) -> Result<Imported, String> {
             ..Default::default()
         })
         .collect();
-    Ok(Imported { items: vec![Node::Folder(root)], environments, warnings: warnings(lost), ..Default::default() })
+    let mut items = vec![Node::Folder(root)];
+    name_responses(&mut items, v);
+    Ok(Imported { items, environments, warnings: warnings(lost), ..Default::default() })
 }
 
 fn v5_children(v: &Value, lost: &mut Lost) -> Vec<Node> {
@@ -354,5 +419,25 @@ mod tests {
         assert_eq!((r.url.as_str(), r.path_params[0].value.as_str()), ("{{h}}/u/:id", "9"));
         assert_eq!(r.scripts.post, "ok()");
         assert_eq!((c.variables.len(), got.environments.len()), (1, 1));
+    }
+
+    #[test]
+    fn response_tags_become_references() {
+        let text = r#"{"_type":"export","__export_format":4,"resources":[
+          {"_id":"w","_type":"workspace","parentId":null,"name":"W"},
+          {"_id":"req_1","_type":"request","parentId":"w","name":"Login, v2","method":"POST","url":"https://h"},
+          {"_id":"req_2","_type":"request","parentId":"w","name":"Me","method":"GET","url":"https://h/me",
+           "authentication":{"type":"bearer","token":"{% response 'body', 'req_1', 'b64::JC50b2tlbg==::46b', 'when-expired', 60 %}"},
+           "headers":[{"name":"X","value":"{% response 'header', 'req_1', 'Location', 'never' %}"},{"name":"Y","value":"{% response 'body', 'req_1', '$..x' %}"}]}
+        ]}"#;
+        let out = crate::interop::import(text).unwrap();
+        let mut ws = crate::model::Workspace::default();
+        out.merge_into(&mut ws, None);
+        let mut ids = vec![];
+        ws.items[0].request_ids(&mut ids);
+        let r = ids.iter().map(|id| ws.request(*id).unwrap()).find(|r| r.name == "Me").unwrap();
+        assert_eq!(r.auth.token, "{{$response('Login, v2', $.token, 60s)}}");
+        assert_eq!(r.headers[0].value, "{{$response('Login, v2', header.Location)}}");
+        assert!(r.headers[1].value.contains("{% response"));
     }
 }

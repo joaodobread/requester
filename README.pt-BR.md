@@ -105,6 +105,22 @@ Também valem os nomes antigos (`postman.setEnvironmentVariable`, `tests[...]`, 
 
 Os scripts não leem arquivos nem executam programas, mas podem ler suas variáveis e acessar a rede. Confira os scripts de coleções de terceiros antes de enviar, ou desligue tudo nas configurações. Um script que roda 10 s sem pausa é interrompido.
 
+## Usar a resposta de outra request
+
+Em vez de um script, escreva `$response(Nome da request, $.campo)` em qualquer campo. Digite `$res` e escolha na lista: depois do primeiro envio, ela mostra os campos que a resposta tem.
+
+| Exemplo | Valor |
+|---|---|
+| `$response(Login, $.token)` | um campo do JSON; `$.itens[0].id`, `$.itens[-1]` e `$['nome com espaço']` também valem |
+| `$response(Login, header.Location)` | um cabeçalho |
+| `$response(Login, status)` | o código de status |
+| `$response(Login)` | o corpo inteiro |
+| `$response(Login, $.token, 15min)` | o campo; se a resposta tiver mais de 15 minutos, envia o Login de novo. `0` envia sempre |
+
+- Sem resposta ainda, ou se a última deu erro (400 ou mais), a outra request é enviada antes, sozinha, com os scripts dela.
+- Cada ambiente tem as suas respostas: o token de um não vai para o outro. Elas ficam só na memória, até fechar o app.
+- Se o nome se repete, inclua a pasta: `$response(Admin/Login, $.token)`. Ao renomear a request, mude também onde ela é citada.
+
 ## Sincronizar computadores
 
 **Sync**, na barra de cima, mantém dois ou mais computadores iguais por um repositório git, sem servidor. Crie um repositório **privado** e vazio, cole o endereço (`voce/requester-data` ou qualquer URL git) e faça o mesmo no outro computador. O app usa o `git` do sistema e o login que ele já tem (`gh auth login` ou chave SSH).

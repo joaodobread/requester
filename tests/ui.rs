@@ -63,6 +63,9 @@ fn start(ws: Option<Workspace>) -> (Harness<'static, App>, Dir) {
 fn shot(h: &mut Harness<App>, name: &str) {
     if let Ok(dir) = std::env::var("REQUESTER_SHOTS") {
         h.run_steps(3);
+        // O carregador do Vulkan cai se vários testes o iniciarem ao mesmo tempo.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock();
         h.render().unwrap().save(format!("{dir}/{name}.png")).unwrap();
     }
 }
@@ -182,7 +185,9 @@ fn sends_with_variables_and_shows_the_response() {
     shot(&mut h, "historico");
     h.state_mut().save_now();
     let saved: Workspace = serde_json::from_slice(&std::fs::read(dir.0.join("workspace.json")).unwrap()).unwrap();
-    assert_eq!(saved, h.state().ws);
+    // As respostas ficam só na memória.
+    assert!(!h.state().ws.answers.is_empty());
+    assert_eq!(saved, Workspace { answers: Default::default(), ..h.state().ws.clone() });
 }
 
 #[test]
@@ -423,7 +428,7 @@ fn failing_pre_script_blocks_and_skip_does_not_send() {
 }
 
 fn type_in(h: &mut Harness<App>, label: &str, text: &str) {
-    h.get_by_label(label).focus();
+    h.get_by_role_and_label(Role::TextInput, label).focus();
     h.run_steps(2);
     h.event(Event::Text(text.into()));
     h.run_steps(3);
@@ -730,4 +735,82 @@ fn two_computers_sync_and_resolve_a_conflict() {
     click(&mut b, "Apply");
     wait(&mut b, "resolvido", idle);
     assert_eq!(saved(&a), saved(&b));
+}
+
+#[test]
+fn uses_the_response_of_another_request() {
+    let port = server();
+    let url = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+    let login = Request { name: "Login".into(), url: url("login"), ..Default::default() };
+    let me = Request { name: "Eu".into(), url: url("me"), auth: Auth { kind: AuthKind::Bearer, ..Default::default() }, ..Default::default() };
+    let id = me.id;
+    let nodes = |list: &[&Request]| list.iter().map(|r| Node::Request(Box::new((*r).clone()))).collect::<Vec<_>>();
+    let ws = Workspace { items: nodes(&[&login, &me]), open_tabs: vec![id], active_tab: Some(id), ..Default::default() };
+    let (mut h, _d) = start(Some(ws));
+    let sent = |h: &Harness<App>| h.state().ws.history.iter().map(|e| e.request.name.clone()).collect::<Vec<_>>();
+
+    // Digitar `$res`, escolher a request e, sem resposta ainda, escrever o campo.
+    click(&mut h, "Auth (Bearer token)");
+    type_in(&mut h, "Token", "$res");
+    shot(&mut h, "response-1");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    shot(&mut h, "response-2");
+    h.key_press(Key::ArrowDown);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let token = |h: &Harness<App>| active(h).auth.token;
+    assert!(token(&h).starts_with("$response(") && token(&h).ends_with(", "), "{}", token(&h));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    type_in(&mut h, "Token", "$response(Login, $.linha)");
+    h.key_press(Key::Escape);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    wait(&mut h, "resposta", |h| sent(h).len() == 2 && h.query_by_label_contains("200").is_some());
+    assert_eq!(sent(&h), ["Eu", "Login"], "o login foi antes, sozinho");
+    click(&mut h, "Sent");
+    assert!(h.query_by_label_contains("Bearer GET /login HTTP/1.1").is_some());
+    // Agora há resposta: não envia o login de novo, e os campos dela aparecem.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    wait(&mut h, "segunda", |h| sent(h).len() == 3);
+    assert_eq!(sent(&h), ["Eu", "Eu", "Login"]);
+    h.get_by_role_and_label(Role::TextInput, "Token").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(2);
+    type_in(&mut h, "Token", "$response(Login, $.");
+    shot(&mut h, "response-3");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(token(&h).ends_with(')'), "{}", token(&h));
+
+    // As duas se citam: erro claro, sem ficar em laço.
+    let mut l = login.clone();
+    l.headers = vec![KeyValue::new("X", "$response(Eu, $.linha, 0)")];
+    *h.state_mut().ws.request_mut(login.id).unwrap() = l;
+    let mut e = active(&h);
+    e.auth.token = "$response(Login, $.linha, 0)".into();
+    h.state_mut().ws.edit(e);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    wait(&mut h, "erro", |h| h.query_by_label_contains("could not be sent").is_some());
+    assert_eq!(sent(&h).len(), 3);
+}
+
+#[test]
+fn the_eye_changes_when_hiding() {
+    let r = Request { auth: Auth { kind: AuthKind::Bearer, token: "4asdf".into(), ..Default::default() }, url: "http://h".into(), ..Default::default() };
+    let id = r.id;
+    let ws = Workspace { items: vec![Node::Request(Box::new(r))], open_tabs: vec![id], active_tab: Some(id), ..Default::default() };
+    let (mut h, _d) = start(Some(ws));
+    click(&mut h, "Auth (Bearer token)");
+    // O risco é uma linha desenhada por cima do olho.
+    let crossed = |h: &Harness<App>, label: &str| {
+        let eye = h.get_by_label(label).rect();
+        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. } if points.iter().all(|p| eye.contains(*p))))
+    };
+    shot(&mut h, "olho-oculto");
+    assert!(crossed(&h, "Show"));
+    click(&mut h, "Show");
+    shot(&mut h, "olho-visivel");
+    assert!(!crossed(&h, "Hide"));
 }
