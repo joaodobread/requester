@@ -12,6 +12,7 @@ publish = false
 base64 = "0.22"
 bytes = "1.12.2"
 chrono = { version = "0.4", features = ["serde"] }
+cookie_store = "0.22"
 eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.33"
 egui-phosphor = "0.11"

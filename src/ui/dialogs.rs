@@ -1,6 +1,6 @@
 use super::kit::{self, Size, icon};
 use super::widgets::{hint, notes, pal, variable_table};
-use super::{Action, create, docs, palette, request, suites, sync};
+use super::{Action, cookies, create, docs, palette, request, suites, sync};
 use crate::curl;
 use crate::i18n::Lang;
 use crate::model::*;
@@ -32,6 +32,7 @@ pub enum Dialog {
     /// Suíte, ou pasta cujos testes rodam. O texto filtra o que adicionar.
     Tests(Uuid, String),
     Docs(Box<docs::View>),
+    Cookies(cookies::View),
 }
 
 impl Dialog {
@@ -79,6 +80,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, ws: &mut Workspace, sync: &sync:
         Dialog::Tests(id, search) => changed = suites::dialog(ui, ws, *id, search, run, actions, &mut close),
         Dialog::Docs(view) => docs::dialog(ui, view, actions, &mut close),
         Dialog::Update(version) => new_version(ui, version, actions, &mut close),
+        Dialog::Cookies(view) => cookies::dialog(ui, view, ws.settings.store_cookies, actions, &mut close),
         Dialog::Settings => changed = settings(ui, &mut ws.settings, actions, &mut close),
     });
     if close || response.should_close() {
@@ -500,8 +502,8 @@ fn settings(ui: &mut Ui, s: &mut Settings, actions: &mut Vec<Action>, close: &mu
     ui.checkbox(&mut s.run_scripts, tr!("Run pre-request and post-response scripts", "Executar scripts de antes e depois do envio"));
     ui.horizontal(|ui| {
         ui.checkbox(&mut s.store_cookies, tr!("Keep cookies between requests", "Guardar cookies entre requests"));
-        if ui.button(tr!("Clear cookies", "Apagar cookies")).clicked() {
-            actions.push(Action::ClearCookies);
+        if ui.button(tr!("See cookies", "Ver cookies")).clicked() {
+            actions.push(Action::Cookies);
         }
     });
     ui.horizontal(|ui| {

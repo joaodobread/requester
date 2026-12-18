@@ -140,11 +140,16 @@ pub fn search(ui: &mut Ui, text: &mut String, tip: &str, label: &str, width: f32
 }
 
 pub fn search_with(ui: &mut Ui, edit: TextEdit, label: &str, width: f32) -> Response {
+    search_icon(ui, edit, icon::MAGNIFYING_GLASS, label, width)
+}
+
+/// Um campo de busca com outro ícone, como o do filtro.
+pub fn search_icon(ui: &mut Ui, edit: TextEdit, glyph: &str, label: &str, width: f32) -> Response {
     const LEFT: f32 = 28.0;
     let width = width.min(ui.available_width());
     let r = ui.add(edit.desired_width(width - LEFT - 8.0).margin(Margin { left: LEFT as i8, right: 8, top: 5, bottom: 5 }));
     let at = pos2(r.rect.left() + 15.0, r.rect.center().y);
-    ui.painter().text(at, Align2::CENTER_CENTER, icon::MAGNIFYING_GLASS, icon_font(14.0), pal(ui).muted);
+    ui.painter().text(at, Align2::CENTER_CENTER, glyph, icon_font(14.0), pal(ui).muted);
     named(&r, label);
     r
 }

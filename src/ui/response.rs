@@ -62,6 +62,8 @@ struct View {
     can_format: bool,
     page: Option<page::View>,
     picture: Option<egui::TextureHandle>,
+    /// Por que o filtro não mostra nada, ou não vale.
+    filter_note: Option<String>,
 }
 
 #[derive(Default)]
@@ -114,6 +116,8 @@ pub struct ResponseState {
     recorded: bool,
     view: Option<View>,
     raw: bool,
+    /// O corpo lido como JSON, para filtrar a cada letra sem ler de novo.
+    json: std::sync::OnceLock<Option<serde_json::Value>>,
     tab: Tab,
     search: Search,
     selected: Option<Selection>,
@@ -159,6 +163,7 @@ impl ResponseState {
             recorded: true,
             view: None,
             raw: false,
+            json: Default::default(),
             tab: Tab::Body,
             search: Search::default(),
             selected: None,
@@ -428,7 +433,7 @@ impl ResponseState {
         (self.job.is_none() && !self.body.is_empty() && browser::shows(&ct)).then_some((ct, &self.body, &head.url))
     }
 
-    fn build_view(&self, ctx: &egui::Context) -> View {
+    fn build_view(&self, ctx: &egui::Context, filter: &str) -> View {
         let ct = self.content_type();
         let (text, binary) = decode(&self.body, &ct);
         let is_json = !binary
@@ -440,12 +445,36 @@ impl ResponseState {
             _ if ct.contains("xml") || ct.contains("html") => Syntax::Xml,
             _ => Syntax::Plain,
         };
-        let text = if is_json && !self.raw { format_json(&text) } else { text };
+        let mut filter_note = None;
+        let filtered = match () {
+            _ if !is_json || filter.trim().is_empty() || self.job.is_some() => None,
+            _ => match (crate::jsonpath::Path::parse(filter), self.json.get_or_init(|| serde_json::from_str(&text).ok())) {
+                (Err(e), _) => {
+                    filter_note = Some(e);
+                    None
+                }
+                (Ok(path), Some(json)) => match path.select(json) {
+                    Some(v) => {
+                        if v.as_array().is_some_and(Vec::is_empty) {
+                            filter_note = Some(tr!("Nothing matches this path.", "Nada corresponde a este caminho.").into());
+                        }
+                        Some(v.to_string())
+                    }
+                    None => {
+                        filter_note = Some(tr!("Nothing at this path.", "Nada neste caminho.").into());
+                        Some(String::new())
+                    }
+                },
+                (Ok(_), None) => None,
+            },
+        };
+        let text = filtered.unwrap_or(text);
+        let text = if is_json && !self.raw && !text.is_empty() { format_json(&text) } else { text };
         let from = self.head.as_ref().map(|h| h.url.as_str()).unwrap_or_default();
         let format = if binary || is_json || self.job.is_some() { None } else { crate::page::format(&ct, &text) };
         let page = format.map(|f| page::View::new(f, &text, from));
         let picture = if binary { page::texture(ctx, &self.body) } else { None };
-        View { rows: split_rows(&text), text, syntax, binary, can_format: is_json, page, picture }
+        View { rows: split_rows(&text), text, syntax, binary, can_format: is_json, page, picture, filter_note }
     }
 
     pub fn show(&mut self, ui: &mut Ui, req: &mut Request, scope: &Scope, actions: &mut Vec<Action>) -> bool {
@@ -719,7 +748,8 @@ impl ResponseState {
             return;
         }
         if self.view.is_none() {
-            self.view = Some(self.build_view(ui.ctx()));
+            let filter = ui.data(|d| d.get_temp::<String>(filter_id(self.request.id))).unwrap_or_default();
+            self.view = Some(self.build_view(ui.ctx(), &filter));
             self.find();
         }
         let Some(view) = &self.view else { return };
@@ -757,8 +787,22 @@ impl ResponseState {
             ui.memory_mut(|m| m.request_focus(search_id));
         }
         let mut research = false;
+        let json = self.view.as_ref().is_some_and(|v| v.can_format);
+        let mut filter = ui.data(|d| d.get_temp::<String>(filter_id(self.request.id))).unwrap_or_default();
+        let mut refilter = false;
         let s = &mut self.search;
         ui.horizontal(|ui| {
+            if json {
+                let tip = tr!("Filter: $.items[*].id", "Filtrar: $.itens[*].id");
+                let field = kit::field(ui, &mut filter, tip).font(egui::TextStyle::Monospace);
+                let label = tr!("Filter the JSON by path", "Filtrar o JSON por caminho");
+                let r = kit::search_icon(ui, field, icon::FUNNEL, label, 260.0);
+                let help = tr!(
+                    "$.items[*].id  every id of the list\n$..id  every id, at any depth\n$.items[0:3]  the first three\n$.items[?(@.price > 10)]  only those that pass the test\n$.items[?(@.email)]  only those that have the field",
+                    "$.itens[*].id  todo id da lista\n$..id  todo id, em qualquer nível\n$.itens[0:3]  os três primeiros\n$.itens[?(@.preco > 10)]  só os que passam no teste\n$.itens[?(@.email)]  só os que têm o campo"
+                );
+                refilter = r.on_hover_text(RichText::new(help).monospace()).changed();
+            }
             let field = kit::field(ui, &mut s.text, &trf!("Find ({})", "Buscar ({})", keys!("F"))).id(search_id);
             let r = kit::search_with(ui, field, tr!("Find in response", "Buscar na resposta"), 260.0);
             research = r.changed();
@@ -783,6 +827,15 @@ impl ResponseState {
                 ui.label(RichText::new(tr!("Nothing found", "Nada encontrado")).color(p.muted));
             }
         });
+        if refilter {
+            ui.data_mut(|d| d.insert_temp(filter_id(self.request.id), filter));
+            self.view = None;
+            self.selected = None;
+            return;
+        }
+        if let Some(note) = self.view.as_ref().and_then(|v| v.filter_note.as_ref()) {
+            kit::help(ui, note);
+        }
         if research {
             self.find();
             self.search.scroll = true;
@@ -934,6 +987,11 @@ impl ResponseState {
             select::follow(ui);
         });
     }
+}
+
+/// Por request, para continuar valendo ao enviar de novo.
+fn filter_id(request: Uuid) -> Id {
+    Id::new(("filtro do json", request))
 }
 
 fn preview_id(request: Uuid) -> Id {

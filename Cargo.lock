@@ -3546,6 +3546,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "cookie_store",
  "eframe",
  "egui",
  "egui-phosphor",

@@ -116,6 +116,7 @@ fn commands(ws: &Workspace, now: &Now) -> Vec<Command> {
         (icon::MOON, "Light or dark theme", "Tema claro ou escuro", "", Action::ToggleTheme),
         (icon::GEAR, "Settings", "Configurações", "", Action::Settings),
         (icon::DOWNLOAD_SIMPLE, "Look for a new version", "Procurar versão nova", "", Action::CheckUpdate),
+        (icon::COOKIE, "See, edit and delete cookies", "Ver, editar e apagar cookies", "", Action::Cookies),
         (icon::COOKIE, "Clear cookies", "Apagar cookies", "", Action::ClearCookies),
     ]);
     out

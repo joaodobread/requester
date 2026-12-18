@@ -37,7 +37,7 @@ Só as de `theme::Palette`.
 | Trocar de seção | `tab` e, embaixo, `line` |
 | Ligar e desligar um modo | `toggle` |
 | Opção em uma configuração | `checkbox` |
-| Campo de texto | `field`; para filtrar ou buscar, `search` |
+| Campo de texto | `field`; para filtrar ou buscar, `search` (`search_icon` quando o ícone é outro) |
 | Escolher um de vários | `combo`, com `choice` em cada opção. Uma seta aparece quando há mais opções |
 | Item de lista | `row` |
 | Método ou tipo da request | `tag` |

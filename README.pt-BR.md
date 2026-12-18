@@ -67,6 +67,8 @@ cargo test
 - **Exporta:** formato próprio, coleção e ambiente do Postman, Insomnia v4, OpenAPI 3 e cURL.
 - **Chamada completa:** a aba **Prévia** mostra a URL, os cabeçalhos e o corpo com os valores no lugar das variáveis, antes de enviar. A aba **Enviado** da resposta mostra o que saiu.
 - **Comentários no corpo JSON:** `//` e `/* */` ficam na request e são removidos no envio, assim como a vírgula que sobrar depois do último item.
+- **Filtro de JSON** na resposta: digite `$.itens[*].id`, `$..id` ou `$.itens[?(@.preco > 10)].nome` e veja só aquilo. Ele continua valendo ao enviar de novo.
+- **Cookies:** veja, edite e apague um a um (Ctrl+P, "cookies", ou nas configurações).
 - **Prévia da resposta:** HTML, Markdown, CSV, texto e imagens, na própria janela. Nada da página é executado nem baixado; um clique abre no navegador, com o visual completo.
 - **Scripts:** JavaScript antes do envio e depois da resposta, com a API `pm` do Postman.
 - **Idiomas:** inglês (padrão) e português. Troque em **⚙ → Language**.
@@ -163,6 +165,7 @@ Em vez de um script, escreva `$response(Nome da request, $.campo)` em qualquer c
 | Exemplo | Valor |
 |---|---|
 | `$response(Login, $.token)` | um campo do JSON; `$.itens[0].id`, `$.itens[-1]` e `$['nome com espaço']` também valem |
+| `$response(Login, $.itens[*].id)` | uma lista em JSON; vale também `$..id` e filtros como `$.itens[?(@.ativo == true)].id` |
 | `$response(Login, header.Location)` | um cabeçalho |
 | `$response(Login, status)` | o código de status |
 | `$response(Login)` | o corpo inteiro |

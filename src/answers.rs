@@ -42,16 +42,10 @@ impl Answer {
                 found.map(|(_, v)| v.clone()).ok_or_else(|| trf!("the response (status {status}) has no header {name}", "a resposta (status {status}) não tem o cabeçalho {name}"))
             }
             Source::Path(path) => {
-                let steps = steps(path)?;
-                let mut v = self.json().ok_or_else(|| trf!("the response (status {status}) is not JSON", "a resposta (status {status}) não é JSON"))?;
-                for s in &steps {
-                    let next = match s {
-                        Step::Key(k) => v.get(k.as_ref()),
-                        Step::Index(i) => v.as_array().and_then(|a| a.get(usize::try_from(if *i < 0 { a.len() as i64 + i } else { *i }).ok()?)),
-                    };
-                    v = next.ok_or_else(|| trf!("{path} does not exist in the response (status {status})", "{path} não existe na resposta (status {status})"))?;
-                }
-                Ok(crate::interop::text(v))
+                let found = crate::jsonpath::Path::parse(path)?;
+                let v = self.json().ok_or_else(|| trf!("the response (status {status}) is not JSON", "a resposta (status {status}) não é JSON"))?;
+                let v = found.select(v).ok_or_else(|| trf!("{path} does not exist in the response (status {status})", "{path} não existe na resposta (status {status})"))?;
+                Ok(crate::interop::text(&v))
             }
         }
     }
@@ -164,7 +158,7 @@ pub fn reference(arguments: &str) -> Result<Reference, String> {
         "" | "$" => Source::Body,
         "status" => Source::Status,
         s if s.starts_with('$') => {
-            steps(s)?;
+            crate::jsonpath::Path::parse(s)?;
             Source::Path(s.to_owned())
         }
         s => match s.strip_prefix("header.") {
@@ -238,6 +232,9 @@ mod tests {
             ("Login, $.l[1].id", "2"),
             ("Login, $.l[-1].id", "2"),
             ("Login, $.l[0]", "{\"id\":1}"),
+            ("Login, $.l[*].id", "[1,2]"),
+            ("Login, $..id", "[1,2]"),
+            ("Login, $.l[?(@.id > 1)].id", "[2]"),
             ("Login, status", "201"),
             ("Login, header.location", "/x"),
             ("Login", body),
@@ -245,7 +242,7 @@ mod tests {
         ] {
             assert_eq!(get(args).as_deref(), Ok(value), "{args}");
         }
-        for bad in ["", "Login, token", "Login, $.nope", "Login, $.l[9]", "Login, $.l[-9]", "Login, $.token, xx", "Login, $..x", "Login, $[", "Login, header.no"] {
+        for bad in ["", "Login, token", "Login, $.nope", "Login, $.l[9]", "Login, $.l[-9]", "Login, $.token, xx", "Login, $..x[", "Login, $[", "Login, header.no"] {
             assert!(get(bad).is_err(), "{bad}");
         }
         assert_eq!(a.paths()[2], ("$['a b']['c.d']".into(), "true".into()));

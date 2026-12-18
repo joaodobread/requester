@@ -16,6 +16,8 @@ A native desktop API client, written in Rust with [egui](https://github.com/emil
 - **Folders and subfolders** with their own variables, auth and scripts, inherited by everything inside.
 - **Variables** (`{{name}}`) from environments, folders and globals, and **named parameters** (`/users/:id`).
 - **Value generators**: `{{$uuid}}`, `{{$presentDate}}`, `{{$futureDate(7d)}}`, `{{$randomInt(1, 6)}}` and more.
+- **JSON filter** in the response: type `$.items[*].id`, `$..id` or `$.items[?(@.price > 10)].name` and see only that. It stays while you send again.
+- **Cookies**: see, edit and delete them one by one (Ctrl+P, "cookies", or in the settings).
 - **Response preview**: HTML, Markdown, CSV, text and images, right in the window. Nothing in the page runs or is downloaded; one click opens it in your browser for the full look.
 - **Values from other responses**, without a script: `$response(Login, $.token)` uses the last response of the request called Login, and sends it first if there is none. Also `$response(Login, header.Location)`, `status`, and a maximum age: `$response(Login, $.token, 15min)`.
 - **Scripts** in JavaScript before sending and after the response, with Postman's `pm` API: set variables, call other requests, sign and test.

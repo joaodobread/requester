@@ -1509,16 +1509,22 @@ fn pages_server() -> u16 {
             let mut s = s.unwrap();
             let mut buf = [0; 4096];
             let n = s.read(&mut buf).unwrap_or(0);
-            let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or_default().to_owned();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+            let cookie = request.lines().find_map(|l| l.strip_prefix("cookie: ").or_else(|| l.strip_prefix("Cookie: "))).unwrap_or("nenhum").to_owned();
+            let extra = if path == "/login" { "Set-Cookie: sessao=abc123; Path=/; HttpOnly\r\nSet-Cookie: tema=escuro; Path=/; Max-Age=7200\r\n" } else { "" };
             let (kind, body) = match path.as_str() {
                 "/html" => ("text/html; charset=utf-8", html.clone().into_bytes()),
                 "/csv" => ("text/csv", "nome;cidade;total\nAna;São Paulo;12,50\nBia;\"Rio; centro\";8,00\n".as_bytes().to_vec()),
                 "/md" => ("text/markdown", b"# Requester\n\nUm cliente **nativo** de APIs.\n\n1. Baixe\n2. Instale\n\n```\nrequester test\n```\n".to_vec()),
                 "/png" => ("image/png", png.clone()),
+                "/json" => ("application/json", br#"{"loja":"Bread","itens":[{"id":7,"nome":"Cafe","preco":29.9},{"id":8,"nome":"Filtro","preco":7.9},{"id":9,"nome":"Caneca","preco":45}]}"#.to_vec()),
+                "/login" => ("text/plain", b"ok".to_vec()),
+                "/eco" => ("text/plain", format!("cookies: {cookie}").into_bytes()),
                 "/spa" => ("text/html", b"<div id=root></div><script src=/app.js></script>".to_vec()),
                 _ => ("text/plain", "uma linha bem comprida ".repeat(40).into_bytes()),
             };
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             let _ = s.write_all(&body);
         }
     });
@@ -1604,4 +1610,65 @@ fn responses_as_pages() {
     go(&mut h, "png");
     shot(&mut h, "pagina-png");
     assert!(h.query_by_label_contains("240 × 90").is_some());
+}
+
+#[test]
+fn json_filter_and_cookies() {
+    let port = pages_server();
+    let request = Request { name: "Loja".into(), url: format!("http://127.0.0.1:{port}/json"), ..Default::default() };
+    let id = request.id;
+    let ws = Workspace { items: vec![Node::Request(Box::new(request))], open_tabs: vec![id], active_tab: Some(id), ..Default::default() };
+    let (mut h, _d) = start(Some(ws));
+    h.state_mut().ws.settings.side_by_side = true;
+    h.run_steps(3);
+    let go = |h: &mut Harness<App>, path: &str| {
+        let mut r = active(h);
+        r.url = format!("http://127.0.0.1:{port}/{path}");
+        h.state_mut().ws.edit(r);
+        let before = h.state().ws.history.len();
+        click(h, "Send");
+        wait(h, path, |h| h.state().ws.history.len() > before && h.query_by_label("Save to a file").is_some());
+        h.run_steps(5);
+    };
+    let filter = "Filter the JSON by path";
+    go(&mut h, "json");
+    assert!(h.query_by_label_contains("\"Filtro\"").is_some());
+    type_in(&mut h, filter, "$.itens[?(@.preco > 10)].nome");
+    shot(&mut h, "filtro-json");
+    assert!(h.query_by_label_contains("\"Cafe\"").is_some() && h.query_by_label_contains("\"Caneca\"").is_some());
+    assert!(h.query_by_label_contains("\"Filtro\"").is_none() && h.query_by_label_contains("loja").is_none());
+    replace(&mut h, filter, "$.itens[");
+    assert!(h.query_by_label_contains("invalid path at character 9").is_some());
+    replace(&mut h, filter, "$.nada");
+    assert!(h.query_by_label("Nothing at this path.").is_some());
+    // Vale também ao enviar de novo.
+    replace(&mut h, filter, "$..id");
+    go(&mut h, "json");
+    assert!(h.query_by_label_contains("\"Cafe\"").is_none() && h.query_by_label_contains("8,").is_some());
+
+    go(&mut h, "login");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::P);
+    h.run_steps(4);
+    h.event(Event::Text("edit and delete cookies".into()));
+    h.run_steps(4);
+    h.key_press(Key::Enter);
+    h.run_steps(5);
+    shot(&mut h, "cookies");
+    assert!(h.query_by_label("sessao").is_some() && h.query_by_label("tema").is_some());
+    assert!(h.query_by_label_contains("Session · HttpOnly").is_some() && h.query_by_label_contains("Expires in 2 h").is_some());
+    // Edita um valor e apaga o outro.
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().as_deref() == Some("abc123")).unwrap().focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("trocado".into()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    h.get_by_label("Delete tema").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("tema").is_none());
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    go(&mut h, "eco");
+    assert!(h.query_by_label_contains("cookies: sessao=trocado").is_some(), "o valor novo foi enviado");
 }

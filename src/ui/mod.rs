@@ -1,6 +1,7 @@
 //! Interface. Cada painel devolve `Action`s, aplicadas depois de desenhar o quadro.
 
 mod call;
+mod cookies;
 mod create;
 mod dialogs;
 mod docs;
@@ -128,6 +129,10 @@ pub(crate) enum Action {
     Variables,
     Settings,
     ClearCookies,
+    Cookies,
+    /// Domínio, caminho e nome; e o valor novo.
+    SetCookie((String, String, String), String),
+    DeleteCookie((String, String, String)),
     CheckUpdate,
     ShowUpdate,
     SkipUpdate(String),
@@ -314,6 +319,9 @@ impl App {
         egui::CentralPanel::default().frame(center).show(ctx, |ui| self.center(ui, &mut actions));
 
         let now = palette::Now { sending: self.ws.active_tab.and_then(|id| self.responses.get(&id)).is_some_and(ResponseState::busy), folder: self.current_folder() };
+        if let Dialog::Cookies(view) = &mut self.dialog {
+            view.list = self.engine.jar().list();
+        }
         if dialogs::show(ctx, &mut self.dialog, &mut self.ws, &self.sync, self.run.as_ref(), &now, &mut actions) {
             self.touch();
         }
@@ -1163,6 +1171,15 @@ impl App {
                 self.engine.clear_cookies();
                 self.toast(tr!("Cookies cleared", "Cookies apagados"), false);
             }
+            Action::Cookies => self.dialog = Dialog::Cookies(Default::default()),
+            Action::SetCookie(key, value) => {
+                if self.engine.jar().set_value(&key, &value) {
+                    self.toast(trf!("{} changed", "{} alterado", key.2), false);
+                } else {
+                    self.toast(trf!("Could not change {}", "Não foi possível alterar {}", key.2), true);
+                }
+            }
+            Action::DeleteCookie(key) => self.engine.jar().remove(&key),
             Action::CheckUpdate => self.ask_version(ctx, true),
             Action::ShowUpdate => {
                 if let Some(v) = self.latest.clone() {

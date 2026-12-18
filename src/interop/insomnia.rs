@@ -731,7 +731,7 @@ mod tests {
           {"_id":"req_1","_type":"request","parentId":"w","name":"Login, v2","method":"POST","url":"https://h"},
           {"_id":"req_2","_type":"request","parentId":"w","name":"Me","method":"GET","url":"https://h/me",
            "authentication":{"type":"bearer","token":"{% response 'body', 'req_1', 'b64::JC50b2tlbg==::46b', 'when-expired', 60 %}"},
-           "headers":[{"name":"X","value":"{% response 'header', 'req_1', 'Location', 'never' %}"},{"name":"Y","value":"{% response 'body', 'req_1', '$..x' %}"}]}
+           "headers":[{"name":"X","value":"{% response 'header', 'req_1', 'Location', 'never' %}"},{"name":"Y","value":"{% response 'body', 'req_1', '$.x[' %}"}]}
         ]}"#;
         let out = crate::interop::import(text).unwrap();
         let mut ws = crate::model::Workspace::default();

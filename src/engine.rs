@@ -5,7 +5,6 @@ use crate::prepare::{Payload, Prepared};
 use crate::proto::{self, grpc};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap};
 use reqwest::{Client, Method, StatusCode, redirect};
 use std::sync::Arc;
@@ -85,7 +84,7 @@ impl Out {
 
 pub struct Engine {
     runtime: tokio::runtime::Runtime,
-    jar: Arc<Jar>,
+    jar: Arc<crate::cookies::Jar>,
     /// Reaproveita conexões enquanto as configurações não mudam.
     /// Das configurações atuais, um por protocolo.
     cached: Option<(Settings, Vec<(Protocol, Client)>)>,
@@ -98,8 +97,11 @@ impl Engine {
     }
 
     pub fn clear_cookies(&mut self) {
-        self.jar = Arc::default();
-        self.cached = None;
+        self.jar.clear();
+    }
+
+    pub fn jar(&self) -> &crate::cookies::Jar {
+        &self.jar
     }
 
     fn client(&mut self, settings: &Settings, protocol: Protocol) -> Result<Client, String> {
@@ -496,9 +498,7 @@ impl Engine {
 
     /// Cookies que iriam para `url`.
     pub fn cookies(&self, url: &url::Url) -> Vec<(String, String)> {
-        let header = self.jar.cookies(url);
-        let text = header.as_ref().and_then(|h| h.to_str().ok()).unwrap_or_default();
-        text.split("; ").filter_map(|c| c.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+        self.jar.values(url)
     }
 
     /// Roda uma tarefa auxiliar (diálogos de arquivo) no mesmo runtime.
